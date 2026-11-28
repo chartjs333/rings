@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export 28 genuine EEGLAB channel locations through MNE, without a template.
+"""Export 28 genuine EEGLAB channel locations, without a template.
 
 Example (only if the source documentation states millimetres):
   python eeg/extract_montage.py --set SYNTH001_bp_01_40_dc.set \
@@ -7,6 +7,7 @@ Example (only if the source documentation states millimetres):
 
 Install dependencies using `python -m pip install -r eeg/requirements.txt`.
 When the SET header has no explicit coordinate unit, the unit must be supplied;
+alternatively, --relative retains native Cartesian XYZ without claiming mm.
 MNE's radius-based 'auto' inference is deliberately not used. Coordinates in a
 SET file may have been imported from a template: their presence does not prove
 that the individual participant's electrodes were digitized.
@@ -54,14 +55,18 @@ def records(value):
         labels = value.get("labels", [])
         if isinstance(labels, str):
             return [value]
-        if np.size(labels) == 0:
+        if labels is None:
             return []
-        labels = np.atleast_1d(labels).tolist()
+        labels = list(labels) if isinstance(labels, (list, tuple)) else np.asarray(labels).reshape(-1).tolist()
+        if not labels:
+            return []
         result = []
         for index in range(len(labels)):
             row = {}
             for key, item in value.items():
-                if isinstance(item, (list, tuple, np.ndarray)) and np.size(item) == len(labels):
+                if isinstance(item, (list, tuple)) and len(item) == len(labels):
+                    row[key] = item[index]
+                elif isinstance(item, np.ndarray) and item.size == len(labels):
                     row[key] = np.asarray(item, dtype=object).reshape(-1)[index]
                 else:
                     row[key] = item
@@ -107,7 +112,8 @@ def resolve_units(chaninfo, requested):
     raise ValueError(
         "The SET file does not declare recognized physical coordinate units. "
         "Supply --montage-units m|dm|cm|mm only when documented for this data, "
-        "or use a separately measured montage; do not guess units from the channel labels."
+        "use --relative for unscaled native coordinates, or use a separately measured montage; "
+        "do not guess units from the channel labels."
     )
 
 
@@ -136,18 +142,18 @@ def frame_metadata(chaninfo):
     }
 
 
-def location(row, label):
+def location(row, label, *, allow_origin=False):
     values = []
     for axis in ("X", "Y", "Z"):
         value = row.get(axis)
         if value is None or np.size(value) != 1:
-            raise ValueError(f"Missing physical Cartesian {axis} coordinate for {label}")
+            raise ValueError(f"Missing Cartesian {axis} coordinate for {label}")
         try:
             values.append(float(np.asarray(value).reshape(-1)[0]))
         except (TypeError, ValueError) as error:
             raise ValueError(f"Invalid {axis} coordinate for {label}") from error
     result = np.asarray(values, dtype=float)
-    if not np.isfinite(result).all() or not np.any(result):
+    if not np.isfinite(result).all() or (not allow_origin and not np.any(result)):
         raise ValueError(f"Missing, zero-placeholder or nonfinite position for {label}")
     return result
 
@@ -174,7 +180,163 @@ def read_order(path):
     return values
 
 
-def extract_montage(set_path, out_path, *, channels=None, montage_units=None, anchor="Cz"):
+def scalar_text(value, field):
+    """EEGLAB represents absent optional strings as None or empty arrays."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, np.ndarray)):
+        size = len(value) if isinstance(value, (list, tuple)) else value.size
+        if not size:
+            return ""
+        if size != 1:
+            raise ValueError(f"Expected a scalar text declaration for {field}")
+        value = value[0] if isinstance(value, (list, tuple)) else value.reshape(-1)[0]
+    if not isinstance(value, str):
+        raise ValueError(f"Expected a scalar text declaration for {field}")
+    return value.strip()
+
+
+def channel_type(row):
+    return scalar_text(row.get("type"), f"channel {row.get('labels')} type").lower() or "eeg"
+
+
+def native_space(chaninfo, included):
+    """Require compatible declarations; never infer a physical unit or frame."""
+    groups = {"units": UNIT_FIELDS, "frame": FRAME_FIELDS, "nosedir": ("nosedir",)}
+    declarations, common = {}, {}
+    undeclared = {"", "unknown", "unspecified", "none"}
+    for kind, fields in groups.items():
+        values, evidence, described_rows = set(), {}, set()
+        global_value = False
+        for label, row in [("EEG.chaninfo", chaninfo), *included]:
+            for field in fields:
+                value = scalar_text(row.get(field), f"{label}.{field}")
+                if value.casefold() in undeclared:
+                    continue
+                canonical = normalized_unit(value) if kind == "units" else None
+                canonical = canonical or value.casefold()
+                if kind == "nosedir":
+                    canonical = canonical if canonical.startswith(("+", "-")) else "+"+canonical
+                evidence[f"{label}.{field}"] = value
+                values.add(canonical)
+                if label == "EEG.chaninfo":
+                    global_value = True
+                else:
+                    described_rows.add(label)
+        if len(values) > 1:
+            raise ValueError(f"Conflicting/mixed native coordinate {kind} declarations; one common Cartesian space is required")
+        if described_rows and len(described_rows) != len(included) and not global_value:
+            raise ValueError(f"Only some exported positions declare coordinate {kind}; a common native space is ambiguous")
+        declarations[kind] = evidence
+        common[kind] = next(iter(values), None)
+    return declarations, common
+
+
+def write_export(set_path, out_path, exported, metadata, axes):
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer, lineterminator="\n")
+    writer.writerow(["channel", *axes, "role"])
+    for name, x, y, z, role in exported:
+        writer.writerow([name, format(x, ".17g"), format(y, ".17g"), format(z, ".17g"), role])
+    csv_bytes = buffer.getvalue().encode("utf-8")
+    metadata = {**metadata, "csv_sha256": hashlib.sha256(csv_bytes).hexdigest()}
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    sidecar = out_path.with_suffix(".json")
+    if sidecar.resolve() == set_path.resolve():
+        raise ValueError("Output sidecar must not overwrite the source")
+    staged = []
+    try:
+        for target, payload in ((out_path, csv_bytes), (sidecar, (json.dumps(metadata, indent=2, ensure_ascii=False, allow_nan=False)+"\n").encode("utf-8"))):
+            with tempfile.NamedTemporaryFile(dir=out_path.parent, prefix=".montage-", delete=False) as handle:
+                handle.write(payload)
+                temporary = Path(handle.name)
+            staged.append((temporary, target))
+        for temporary, target in staged:
+            temporary.replace(target)
+    finally:
+        for temporary, _ in staged:
+            temporary.unlink(missing_ok=True)
+    return metadata
+
+
+def extract_relative(set_path, out_path, eeg, chaninfo, rows, source_rows, selected, anchor, custom_order):
+    canonical = {row["labels"].casefold(): row["labels"] for row in rows if channel_type(row) == "eeg"}
+    if selected is None:
+        selected = list(canonical.values())
+    try:
+        selected = [canonical[str(name).casefold()] for name in selected]
+    except KeyError as error:
+        raise ValueError(f"Selected channel is missing or is not an EEG signal: {error.args[0]}") from error
+    if len(selected) != 28:
+        raise ValueError(f"Expected 28 EEG signals, found {len(selected)}; use --channels to state the exact 28")
+    included = [(name, source_rows[name.casefold()]) for name in selected]
+    points = np.array([location(row, name, allow_origin=True) for name, row in included])
+    with np.errstate(over="ignore", invalid="ignore"):
+        centered = points - points[0]
+    if not np.isfinite(centered).all():
+        raise ValueError("Native coordinates overflow relative distance calculation")
+    span = float(np.abs(centered).max())
+    if not span or len(np.unique(points, axis=0)) != 28 or np.linalg.matrix_rank(centered/span) < 2:
+        raise ValueError("Native signal positions are coincident, duplicate or geometrically collapsed")
+    if not isinstance(anchor, str) or not anchor.strip():
+        raise ValueError("--anchor must name an actual signal or supplied reference location")
+    selected_by_key = {name.casefold(): i for i, name in enumerate(selected)}
+    exported = [(name, *map(float, point), "signal") for name, point in zip(selected, points)]
+    anchor_origin = "selected_recorded_signal"
+    if anchor.casefold() in selected_by_key:
+        index = selected_by_key[anchor.casefold()]
+        anchor_name, anchor_point = selected[index], points[index]
+    else:
+        reference = source_rows.get(anchor.casefold())
+        anchor_origin = "recorded_channel_not_selected_as_signal"
+        if reference is None:
+            reference = lookup_rows(records(chaninfo.get("nodatchans"))).get(anchor.casefold())
+            anchor_origin = "EEG.chaninfo.nodatchans"
+        if reference is None:
+            raise ValueError(f"Anchor {anchor!r} has no actual location in the SET file; choose an actual channel with --anchor. No reference position will be invented.")
+        anchor_name = reference["labels"]
+        anchor_point = location(reference, anchor_name, allow_origin=True)
+        if np.any(np.all(points == anchor_point, axis=1)):
+            raise ValueError("Reference position duplicates a selected signal position")
+        included.append((anchor_name, reference))
+        exported.append((anchor_name, *map(float, anchor_point), "reference"))
+    declarations, common = native_space(chaninfo, included)
+    with np.errstate(over="ignore", invalid="ignore"):
+        delta = points - anchor_point
+        distances = np.hypot(np.hypot(delta[:, 0], delta[:, 1]), delta[:, 2])
+    if not np.isfinite(distances).all() or not float(distances.max()):
+        raise ValueError("Native distances are nonfinite or all coincident at the anchor")
+    trials = int(eeg.get("trials", 1))
+    if trials < 1:
+        raise ValueError("Invalid EEGLAB trial count")
+    known_units = common["units"] if common["units"] in UNIT_TO_METRES else None
+    metadata = {
+        "schema": "rings-eeg-montage-v1", "source_file": set_path.name,
+        "source_sha256": file_hash(set_path), "reader": "pymatreader.read_mat (EEGLAB Cartesian chanlocs)",
+        "geometry_mode": "relative", "mne_used": False, "output_units": "native",
+        "source_units": known_units or "native_unspecified", "native_units": known_units or "unspecified",
+        "units_source": "explicit_set_declaration" if known_units else "unspecified",
+        "physical_distance_units_claimed": False, "coordinate_scaling_applied": False,
+        "source_declarations": declarations, "coordinate_columns": ["x_native", "y_native", "z_native"],
+        "coordinate_frame": {"source_frame": common["frame"] or "unspecified",
+                             "source_frame_verified_independently": False, "axes": "original EEGLAB X,Y,Z; no rotation/translation",
+                             "common_space_basis": "One SET Cartesian location array and compatible global/per-position declarations; absent provenance is not independently verified"},
+        "position_source": "actual SET Cartesian channel/reference locations; unscaled native space",
+        "individual_digitization_verified": False,
+        "position_provenance_note": "File locations may be individually digitized or imported. No standard positions, missing XYZ components, fiducials, units, or anatomical groups are inferred.",
+        "recording_kind": "continuous" if trials == 1 else "epoched", "trials": trials,
+        "signal_count": 28, "channel_order": selected,
+        "selection": "explicit channel order" if custom_order else "EEG file order",
+        "anchor": anchor_name, "anchor_source": anchor_origin, "reference_rows": len(exported)-28,
+        "anchor_note": "Geometric distance anchor only; no EEG rereferencing or anchor inference.",
+        "dmax_native": float(distances.max()), "offsets_normalized": (distances/distances.max()).tolist(),
+        "distance_normalization": "distance(channel,anchor) / max distance over all 28 signals; invariant to common translation, rotation and uniform positive scale. No distance in mm is claimed.",
+        "warnings": [] if known_units else ["Native coordinate units are unspecified; only dimensionless normalized distances may be interpreted."],
+    }
+    return write_export(set_path, out_path, exported, metadata, ("x_native", "y_native", "z_native"))
+
+
+def extract_montage(set_path, out_path, *, channels=None, montage_units=None, anchor="Cz", relative=False):
     set_path, out_path = Path(set_path), Path(out_path)
     if out_path.suffix.lower() != ".csv":
         raise ValueError("--out must end in .csv; existing source/data files will not be overwritten")
@@ -198,16 +360,20 @@ def extract_montage(set_path, out_path, *, channels=None, montage_units=None, an
     source_rows = lookup_rows(rows)
     if len(rows) != int(eeg.get("nbchan", -1)):
         raise ValueError("SET channel count and channel-location row count differ")
-    units, units_source, unit_fields, unknown_unit_fields = resolve_units(chaninfo, montage_units)
-    frame = frame_metadata(chaninfo)
     selected = read_order(channels) if isinstance(channels, (str, Path)) else channels
     if selected is not None and (len(selected) != 28 or len({str(s).casefold() for s in selected}) != 28):
         raise ValueError("Exactly 28 unique signal channels must be selected")
+    if relative:
+        if montage_units is not None:
+            raise ValueError("--relative and --montage-units are mutually exclusive; relative mode applies no physical scale")
+        return extract_relative(set_path, out_path, eeg, chaninfo, rows, source_rows, selected, anchor, channels is not None)
+    units, units_source, unit_fields, unknown_unit_fields = resolve_units(chaninfo, montage_units)
+    frame = frame_metadata(chaninfo)
     # Validate real Cartesian fields before invoking MNE, which can create
     # fiducials for an incomplete montage. Such fiducials are never exported.
     for row in rows:
         label = row["labels"]
-        if selected is None and str(row.get("type", "eeg")).lower() not in ("", "eeg"):
+        if selected is None and channel_type(row) != "eeg":
             continue
         if selected is None or label.casefold() in {str(s).casefold() for s in selected}:
             location(row, label)
@@ -289,12 +455,6 @@ def extract_montage(set_path, out_path, *, channels=None, montage_units=None, an
         if np.any(np.all(np.isclose(points, point, rtol=0, atol=1e-9), axis=1)):
             raise ValueError("Reference position duplicates a selected signal position")
         exported.append((anchor_name, *map(float, point), "reference"))
-    buffer = io.StringIO(newline="")
-    writer = csv.writer(buffer, lineterminator="\n")
-    writer.writerow(["channel", "x_mm", "y_mm", "z_mm", "role"])
-    for name, x, y, z, role in exported:
-        writer.writerow([name, format(x, ".17g"), format(y, ".17g"), format(z, ".17g"), role])
-    csv_bytes = buffer.getvalue().encode("utf-8")
     metadata = {
         "schema": "rings-eeg-montage-v1", "source_file": set_path.name,
         "source_sha256": file_hash(set_path), "mne_version": mne.__version__, "reader": reader,
@@ -315,25 +475,9 @@ def extract_montage(set_path, out_path, *, channels=None, montage_units=None, an
         "reference_rows": len(exported)-28, "mean_signal_radius_mm": mean_radius,
         "scale_check_note": "Origin-dependent head radius is diagnostic only, not a scale inference or proof of declared units/digitization. Relative distances remain translation invariant.",
         "plausibility_warnings": plausibility,
-        "warnings": captured, "csv_sha256": hashlib.sha256(csv_bytes).hexdigest(),
+        "warnings": captured,
     }
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    if sidecar.resolve() == out_path.resolve() or sidecar.resolve() == set_path.resolve():
-        raise ValueError("Use a .csv output path distinct from the source and its JSON sidecar")
-    # Both bytes are prepared before publication; invalid input leaves no output.
-    staged = []
-    try:
-        for target, payload in ((out_path, csv_bytes), (sidecar, (json.dumps(metadata, indent=2, ensure_ascii=False, allow_nan=False)+"\n").encode("utf-8"))):
-            with tempfile.NamedTemporaryFile(dir=out_path.parent, prefix=".montage-", delete=False) as handle:
-                handle.write(payload)
-                temporary = Path(handle.name)
-            staged.append((temporary, target))
-        for temporary, target in staged:
-            temporary.replace(target)
-    finally:
-        for temporary, _ in staged:
-            temporary.unlink(missing_ok=True)
-    return metadata
+    return write_export(set_path, out_path, exported, metadata, ("x_mm", "y_mm", "z_mm"))
 
 
 def main():
@@ -341,12 +485,14 @@ def main():
     parser.add_argument("--set", dest="set_path", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--channels", type=Path, help="Exactly 28 signal labels, one per line, in output order")
-    parser.add_argument("--montage-units", choices=tuple(UNIT_TO_METRES), help="Actual documented XYZ units; required if the header does not declare them")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--montage-units", choices=tuple(UNIT_TO_METRES), help="Actual documented XYZ units; required for physical export if the header does not declare them")
+    mode.add_argument("--relative", action="store_true", help="Keep common native Cartesian XYZ without guessing physical units; export x_native,y_native,z_native")
     parser.add_argument("--anchor", default="Cz", help="Actual signal or recorded reference coordinate used as geometric anchor")
     args = parser.parse_args()
     try:
         metadata = extract_montage(args.set_path, args.out, channels=args.channels,
-                                   montage_units=args.montage_units, anchor=args.anchor)
+                                   montage_units=args.montage_units, anchor=args.anchor, relative=args.relative)
     except (OSError, ValueError, RuntimeError) as error:
         parser.exit(2, f"Montage extraction failed: {error}\n")
     print(json.dumps({key: metadata[key] for key in ("signal_count", "anchor", "reference_rows", "source_units", "reader", "csv_sha256")}, ensure_ascii=False))

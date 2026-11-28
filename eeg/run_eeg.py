@@ -119,6 +119,30 @@ def compile_java(where):
     return [java,"-Xmx2g","-XX:-UseFMA","-cp",str(where),"EegSimulation"]
 
 
+def prepare_montage(args, out):
+    """Resolve the 28 channels and retain an extracted montage with the results."""
+    if args.montage:
+        if args.channels:
+            raise ValueError("--channels selects electrodes during extraction; the supplied --montage already specifies them")
+        montage = load_montage(args.montage, args.anchor)
+        digest = file_hash(args.montage)
+        out.mkdir(parents=True, exist_ok=False)
+        return montage, digest
+
+    if not args.recording or args.recording.suffix.lower() != ".set":
+        raise ValueError("Supply --montage for manifests and recordings other than a single EEGLAB .set")
+
+    from extract_montage import extract_montage
+    with tempfile.TemporaryDirectory(prefix="rings-eeg-montage-") as tmp:
+        source = Path(tmp) / "montage.csv"
+        metadata = extract_montage(args.recording, source, channels=args.channels, anchor=args.anchor, relative=True)
+        montage = load_montage(source, args.anchor)
+        out.mkdir(parents=True, exist_ok=False)
+        shutil.copyfile(source, out / "montage.csv")
+        shutil.copyfile(source.with_suffix(".json"), out / "montage.json")
+        return montage, metadata["csv_sha256"]
+
+
 def run(args):
     if not math.isfinite(args.scale_uv) or args.scale_uv <= 0 or not math.isfinite(args.threshold) or args.threshold < 0:
         raise ValueError("Invalid input scale or response threshold")
@@ -134,15 +158,14 @@ def run(args):
             raise FileNotFoundError(f'Recording file not found: {r["path"]}')
     graph = args.graph.resolve()
     graph_hash = file_hash(graph)
-    montage = load_montage(args.montage, args.anchor)
-    channels = list(montage.channels)
     marks = {demo_source(row["path"]) for row in rows}
     if len(marks) > 1 and not args.demo:
         raise ValueError("Recordings with synthetic and unmarked sources cannot be combined for a real-data analysis")
     demo = bool(args.demo or True in marks or (args.manifest and demo_source(args.manifest.resolve())))
     trigger_info = describe_triggers(args.trigger_codebook, args.event_code)
     out = args.out.resolve()
-    out.mkdir(parents=True, exist_ok=False)
+    montage, montage_hash = prepare_montage(args, out)
+    channels = list(montage.channels)
     write_mapping_csv(montage,out/"electrode_mapping.csv",carrier_hz=args.carrier_hz,spread_cents=args.spread_cents)
     base_config = dict(stimulus=args.stimulus, threshold=args.threshold, min_duration_ms=args.min_duration_ms,
                        scale_uv=args.scale_uv, reference=args.reference, csv_unit=args.csv_unit,
@@ -193,7 +216,7 @@ def run(args):
                                 group=row["group"], split=row["split"], demo=demo,
                                 graph_sha256=graph_hash, channel_names=channels, config=config,
                                 samples=samples, drive_sha256=file_hash(drive), preprocessing=info,
-                                montage_sha256=file_hash(args.montage), electrical_reference=args.reference,
+                                montage_sha256=montage_hash, electrical_reference=args.reference,
                                 audio_anchor=montage.reference, source_file=row["path"].name,
                                 trigger_dictionary=trigger_info)
                 if args.audio:
@@ -213,7 +236,8 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     mode=p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--manifest",type=Path); mode.add_argument("--recording",type=Path)
-    p.add_argument("--montage",type=Path,required=True)
+    p.add_argument("--montage",type=Path,help="28-channel montage CSV (one .set can use its own relative XYZ positions)")
+    p.add_argument("--channels",type=Path,help="28 EEG labels, one per line, for a montage taken from the recording")
     p.add_argument("--graph",type=Path,default=REPO/".runtime/java_graph/graph.bin")
     p.add_argument("--out",type=Path,required=True,help="New output directory")
     p.add_argument("--anchor",default="Cz",help="Geometric reference electrode (audio only)")

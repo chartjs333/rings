@@ -52,24 +52,53 @@ class Montage:
 
     def mapping(self, *, carrier_hz: float = 220.0,
                 spread_cents: float = 50.0) -> list[dict[str, Any]]:
-        low, high, cents = _frequencies(self, carrier_hz, spread_cents)
-        return [
-            {"channel": name, "reference": self.reference,
-             "x_mm": float(self.coordinates_mm[i, 0]),
-             "y_mm": float(self.coordinates_mm[i, 1]),
-             "z_mm": float(self.coordinates_mm[i, 2]),
-             "distance_mm": float(self.distances_mm[i]),
-             "dmax_mm": self.dmax_mm,
-             "offset_normalized": float(self.offsets_normalized[i]),
-             "detuning_cents": float(cents[i]),
-             "carrier_hz": float(carrier_hz),
-             "lower_hz": float(low[i]), "upper_hz": float(high[i])}
-            for i, name in enumerate(self.channels)
-        ]
+        return _mapping(self, self.coordinates_mm, self.distances_mm, self.dmax_mm,
+                        "mm", carrier_hz, spread_cents)
 
 
 @dataclass(frozen=True)
-class RenderResult:
+class NativeMontage:
+    """Relative geometry in one common, unspecified source coordinate scale.
+
+    Native values are never identified as physical lengths. Only distance/Dmax
+    determines the audio mapping; a common scale factor leaves it unchanged.
+    """
+
+    channels: list[str]
+    coordinates_native: np.ndarray
+    distances_native: np.ndarray
+    offsets_normalized: np.ndarray
+    reference: str
+    reference_coordinates_native: np.ndarray
+    dmax_native: float
+
+    def mapping(self, *, carrier_hz: float = 220.0,
+                spread_cents: float = 50.0) -> list[dict[str, Any]]:
+        return _mapping(self, self.coordinates_native, self.distances_native,
+                        self.dmax_native, "native", carrier_hz, spread_cents)
+
+
+def _mapping(montage: Montage | NativeMontage, coordinates: np.ndarray,
+             distances: np.ndarray, dmax: float, suffix: str,
+             carrier_hz: float, spread_cents: float) -> list[dict[str, Any]]:
+    low, high, cents = _frequencies(montage, carrier_hz, spread_cents)
+    return [
+        {"channel": name, "reference": montage.reference,
+         f"x_{suffix}": float(coordinates[i, 0]),
+         f"y_{suffix}": float(coordinates[i, 1]),
+         f"z_{suffix}": float(coordinates[i, 2]),
+         f"distance_{suffix}": float(distances[i]),
+         f"dmax_{suffix}": dmax,
+         "offset_normalized": float(montage.offsets_normalized[i]),
+         "detuning_cents": float(cents[i]),
+         "carrier_hz": float(carrier_hz),
+         "lower_hz": float(low[i]), "upper_hz": float(high[i])}
+        for i, name in enumerate(montage.channels)
+    ]
+
+
+@dataclass(frozen=True)
+class _RenderResultBase:
     output: str
     sample_rate_hz: int
     samples: int
@@ -85,16 +114,30 @@ class RenderResult:
     normalization_gain: float | None
     pcm_peak: int
     reference: str
-    dmax_mm: float
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
-def load_montage(path: str | Path, reference: str) -> Montage:
+@dataclass(frozen=True)
+class RenderResult(_RenderResultBase):
+    dmax_mm: float
+
+
+@dataclass(frozen=True)
+class NativeRenderResult(_RenderResultBase):
+    dmax_native: float
+    coordinate_mode: str = "relative"
+    coordinate_units: str = "unspecified"
+
+
+def load_montage(path: str | Path, reference: str) -> Montage | NativeMontage:
     """Load exactly 28 signal rows and an optional reference-only coordinate row.
 
-    CSV columns are ``channel,x_mm,y_mm,z_mm`` and optional ``role``. Missing or
+    CSV columns are either ``channel,x_mm,y_mm,z_mm`` for physical millimetres or
+    ``channel,x_native,y_native,z_native`` for relative coordinates in one common
+    unspecified scale, with optional ``role``. Mixed schemas are rejected.
+    Relative geometry requires a positive finite Dmax. Missing or
     empty role means ``signal``; the only other allowed role is ``reference``.
     A reference-only row must name the requested reference and is excluded from
     signal count/order and Dmax. A reference may instead be one of the 28 signals.
@@ -110,11 +153,17 @@ def load_montage(path: str | Path, reference: str) -> Montage:
     with Path(path).open("r", encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle)
         fields = reader.fieldnames
-        required = {"channel", "x_mm", "y_mm", "z_mm"}
         if fields is None or len(set(fields)) != len(fields):
             raise ValueError("Missing or duplicate montage CSV headers")
+        mm_axes = ("x_mm", "y_mm", "z_mm")
+        native_axes = ("x_native", "y_native", "z_native")
+        if set(fields).intersection(mm_axes) and set(fields).intersection(native_axes):
+            raise ValueError("Mixed physical and native montage coordinate schemas")
+        native = bool(set(fields).intersection(native_axes))
+        axes = native_axes if native else mm_axes
+        required = {"channel", *axes}
         if not required.issubset(fields) or set(fields) - required - {"role"}:
-            raise ValueError("Montage requires channel,x_mm,y_mm,z_mm and optional role")
+            raise ValueError("Montage requires channel,x_mm,y_mm,z_mm or channel,x_native,y_native,z_native and optional role")
         for line, row in enumerate(reader, 2):
             if None in row or any(row.get(field) is None for field in required):
                 raise ValueError(f"Malformed montage row {line}")
@@ -128,7 +177,7 @@ def load_montage(path: str | Path, reference: str) -> Montage:
             if role == "reference" and name.casefold() != reference_key:
                 raise ValueError("A reference-only row must name the requested reference")
             try:
-                xyz = np.asarray([float(row[axis]) for axis in ("x_mm", "y_mm", "z_mm")], dtype=np.float64)
+                xyz = np.asarray([float(row[axis]) for axis in axes], dtype=np.float64)
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"Nonnumeric montage coordinate at row {line}") from exc
             if not np.all(np.isfinite(xyz)):
@@ -143,18 +192,25 @@ def load_montage(path: str | Path, reference: str) -> Montage:
     canonical_reference, ref_xyz, _ = refs[0]
     coordinates = np.stack([row[1] for row in signals])
     with np.errstate(over="ignore", invalid="ignore"):
-        distances = np.linalg.norm(coordinates - ref_xyz, axis=1)
+        difference = coordinates - ref_xyz
+        # Hypot avoids spurious square overflow/underflow at arbitrary native
+        # scales. Keep the existing physical path and its outputs unchanged.
+        distances = (np.hypot.reduce(difference, axis=1) if native
+                     else np.linalg.norm(difference, axis=1))
     if not np.all(np.isfinite(distances)):
         raise ValueError("Electrode coordinates overflow Euclidean distance calculation")
     dmax = float(distances.max())
+    if native and dmax <= 0:
+        raise ValueError("Degenerate relative montage: Dmax must be positive")
     offsets = distances / dmax if dmax > 0 else np.zeros(CHANNEL_COUNT, dtype=np.float64)
     for array in (coordinates, distances, offsets, ref_xyz):
         array.setflags(write=False)
-    return Montage([row[0] for row in signals], coordinates, distances, offsets,
-                   canonical_reference, ref_xyz, dmax)
+    montage_type = NativeMontage if native else Montage
+    return montage_type([row[0] for row in signals], coordinates, distances, offsets,
+                        canonical_reference, ref_xyz, dmax)
 
 
-def _frequencies(montage: Montage, carrier_hz: float,
+def _frequencies(montage: Montage | NativeMontage, carrier_hz: float,
                  spread_cents: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if not math.isfinite(carrier_hz) or carrier_hz <= 0:
         raise ValueError("carrier_hz must be finite and positive")
@@ -170,7 +226,7 @@ def _frequencies(montage: Montage, carrier_hz: float,
     return carrier_hz / ratio, carrier_hz * ratio, cents
 
 
-def write_mapping_csv(montage: Montage, output: str | Path, *,
+def write_mapping_csv(montage: Montage | NativeMontage, output: str | Path, *,
                       carrier_hz: float = 220.0, spread_cents: float = 50.0) -> None:
     """Export the exact audio mapping, including fixed Dmax and shared carrier."""
     rows = montage.mapping(carrier_hz=carrier_hz, spread_cents=spread_cents)
@@ -215,10 +271,10 @@ def _mix_interval(knots: np.ndarray, first_ms: int, sample_rate_hz: int,
     return mix
 
 
-def render_wav(activity_file: str | Path, montage: Montage, output: str | Path, *,
+def render_wav(activity_file: str | Path, montage: Montage | NativeMontage, output: str | Path, *,
                carrier_hz: float = 220.0, spread_cents: float = 50.0,
                sample_rate_hz: int = 44100, release_ms: int = 1,
-               peak_fraction: float = 0.95, chunk_frames: int = 1000) -> RenderResult:
+               peak_fraction: float = 0.95, chunk_frames: int = 1000) -> RenderResult | NativeRenderResult:
     """Stream RINGSEGA activity into a globally normalized mono PCM16 WAV.
 
     ``sample_rate_hz`` is 44100 or 48000. ``release_ms`` is 0 or 1. The temporary
@@ -313,11 +369,13 @@ def render_wav(activity_file: str | Path, montage: Montage, output: str | Path, 
             normalization_gain = 0.0 if raw_peak == 0 else peak_fraction / raw_peak
             if not math.isfinite(normalization_gain):
                 normalization_gain = None
-            return RenderResult(str(target), sample_rate_hz, audio_samples,
+            result_type = NativeRenderResult if isinstance(montage, NativeMontage) else RenderResult
+            dmax = montage.dmax_native if isinstance(montage, NativeMontage) else montage.dmax_mm
+            return result_type(str(target), sample_rate_hz, audio_samples,
                                 audio_samples / sample_rate_hz, activity_samples,
                                 ACTIVITY_RATE_HZ, channels, float(carrier_hz), float(spread_cents),
                                 release_ms, float(peak_fraction), raw_peak, normalization_gain,
-                                pcm_peak, montage.reference, montage.dmax_mm)
+                                pcm_peak, montage.reference, dmax)
         finally:
             for path in (spool_path, wav_path):
                 if path is not None:
