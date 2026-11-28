@@ -188,7 +188,7 @@ def _load_set(path: Path) -> dict:
 
 def _set_info(eeg: dict) -> dict:
     n = _integer(eeg["nbchan"], "EEG.nbchan", 1)
-    p = _integer(eeg["pnts"], "EEG.pnts", 2)
+    p = _integer(eeg["pnts"], "EEG.pnts", 1)
     trials = _integer(eeg["trials"], "EEG.trials", 1)
     rate = _number(eeg["srate"], "EEG.srate", positive=True)
     locs = _records(eeg["chanlocs"])
@@ -228,8 +228,97 @@ def _set_info(eeg: dict) -> dict:
 
 
 def inspect_eeglab(recording: Path) -> dict:
-    """Metadata preflight, without subject/history or guessed coordinate units."""
-    return _set_info(_load_set(Path(recording)))
+    """Metadata preflight, without reading external .fdt samples.
+
+    ``storage`` identifies embedded arrays or modern float32-LE FDT storage.
+    ``sidecar`` is None for embedded arrays; otherwise it has filename,
+    expected_bytes, exists, actual_bytes (None if missing), and size_matches.
+    Missing/truncated sidecars are reported here and rejected when reading data.
+    The SET itself is decoded; this does not claim to avoid embedded data reads.
+    No subject/history fields or physical coordinate units are inferred.
+    """
+    recording = Path(recording)
+    eeg = _load_set(recording)
+    info = _set_info(eeg)
+    info.update(_storage_info(eeg["data"], recording, info))
+    return info
+
+
+def _storage_info(data, path: Path, info: dict) -> dict:
+    if not isinstance(data, str):
+        return {"storage": "embedded_matlab_array", "sidecar": None}
+    # Resolve the basename beside the SET, never an old acquisition-machine path.
+    name = data.replace("\\", "/").split("/")[-1]
+    if Path(name).suffix.lower() != ".fdt":
+        raise ValueError("Only modern little-endian float32 .fdt sidecars are supported; re-save legacy .dat in EEGLAB")
+    sidecar = path.parent / name
+    exists = sidecar.is_file()
+    actual = sidecar.stat().st_size if exists else None
+    expected = info["nbchan"] * info["pnts"] * info["trials"] * 4
+    return {"storage": "external_float32_le_fdt_matlab_column_order",
+            "sidecar": {"filename": name, "expected_bytes": expected,
+                        "exists": exists, "actual_bytes": actual,
+                        "size_matches": actual == expected}}
+
+
+def _boundary_cuts(info: dict) -> dict[int, list[int]]:
+    """Index cuts in O(events + cuts log cuts), without scanning per epoch."""
+    points = _integer(info["pnts"], "pnts", 1)
+    trials = _integer(info.get("trials", 1), "trials", 1)
+    total = points * trials
+    cuts: dict[int, set[int]] = {}
+    for event in info.get("events", []):
+        if str(event["code"]).casefold() != "boundary":
+            continue
+        latency = _number(event["latency"], "boundary latency")
+        # Standard EEGLAB endpoint boundaries are 0.5 and total+0.5.
+        # Integer zero is also an unambiguous before-first-sample endpoint.
+        if not 0 <= latency <= total + 0.5:
+            raise ValueError("EEGLAB boundary latency is outside the stored recording")
+        cut = math.floor(latency)
+        epoch, local = divmod(cut, points)
+        if local:  # Epoch endpoints are already independent reset boundaries.
+            cuts.setdefault(epoch, set()).add(local)
+    return {epoch: sorted(local) for epoch, local in cuts.items()}
+
+
+def recording_segments(info: dict, first_seconds: float | None = None) -> list[tuple[int, int, int]]:
+    """Return every continuous stored segment as (epoch, start, exclusive stop).
+
+    Indices are zero-based and local to each epoch, in stored chronological order;
+    epochs are never joined. EEGLAB boundary latency L is on the concatenated
+    1-based sample timeline and cuts after floor(L): 100.5 and integer 100 both
+    split [0,100) from [100,...). Endpoint events create no empty segments.
+    Boundary durations describe removed data, not further samples to discard.
+
+    ``first_seconds`` limits the total retained *stored* samples to
+    floor(seconds * source_sfreq_hz), across all gaps and epochs. Missing time is
+    neither synthesized nor charged against this budget. No limit retains every
+    source sample exactly once, including segments shorter than one millisecond.
+    """
+    points = _integer(info["pnts"], "pnts", 1)
+    trials = _integer(info.get("trials", 1), "trials", 1)
+    rate = _number(info["source_sfreq_hz"], "source sampling rate", positive=True)
+    remaining = points * trials
+    if first_seconds is not None:
+        seconds = _number(first_seconds, "first_seconds", positive=True)
+        budget = math.floor(Fraction(str(seconds)) * Fraction(str(rate)))
+        if budget < 1:
+            raise ValueError("first_seconds retains no complete source samples")
+        remaining = min(remaining, budget)
+    cuts = _boundary_cuts(info)
+    result = []
+    for epoch in range(trials):
+        start = 0
+        for stop in [*cuts.get(epoch, ()), points]:
+            selected_stop = min(stop, start + remaining)
+            if selected_stop > start:
+                result.append((epoch, start, selected_stop))
+                remaining -= selected_stop - start
+            if remaining == 0:
+                return result
+            start = stop
+    return result
 
 
 def _read_eeglab(path: Path, epoch: int | None) -> tuple[np.ndarray, dict, list[Path]]:
@@ -243,15 +332,13 @@ def _read_eeglab(path: Path, epoch: int | None) -> tuple[np.ndarray, dict, list[
         raise ValueError("epoch is outside this EEGLAB recording")
     data = eeg["data"]
     paths = [path]
+    info.update(_storage_info(data, path, info))
     if isinstance(data, str):
-        # The sidecar belongs beside the attached .set, not at an old workstation path.
-        sidecar_name = data.replace("\\", "/").split("/")[-1]
-        if Path(sidecar_name).suffix.lower() != ".fdt":
-            raise ValueError("Only modern little-endian float32 .fdt sidecars are supported; re-save legacy .dat in EEGLAB")
+        sidecar_name = info["sidecar"]["filename"]
         sidecar = path.parent / sidecar_name
-        if not sidecar.is_file():
+        if not info["sidecar"]["exists"]:
             raise ValueError("Missing EEGLAB sidecar: place " + sidecar_name + " beside the .set file")
-        if sidecar.stat().st_size != n * p * trials * 4:
+        if not info["sidecar"]["size_matches"]:
             raise ValueError("EEGLAB .fdt size does not match nbchan*pnts*trials float32 values")
         data = np.memmap(sidecar, mode="r", dtype="<f4", shape=(n, p, trials), order="F")
         paths.append(sidecar)
@@ -378,13 +465,7 @@ def _window(info: dict, n: int, *, event_code, event_occurrence, window_start_ms
     stop = min(n, int(math.ceil(stop_exact - 1e-9)))
     if stop - start < 2:
         raise ValueError("Selected window must contain at least two source samples")
-    for item in info.get("events", []):
-        if item["code"].casefold() == "boundary":
-            boundary = item["latency"] - 1
-            if info["trials"] > 1:
-                boundary -= info["selected_epoch"] * info["pnts"]
-            if start < boundary < stop - 1:
-                raise ValueError("Selected window crosses an EEGLAB boundary/discontinuity; choose a window within one continuous segment")
+    _check_continuous(info, start, stop)
     return start, stop, {"start_sample_zero_based": start, "stop_sample_exclusive": stop,
                          "requested_window_start_ms": start_ms, "requested_window_ms": window_ms,
                          "requested_max_seconds": max_seconds, "selected_event": event,
@@ -393,12 +474,35 @@ def _window(info: dict, n: int, *, event_code, event_occurrence, window_start_ms
                          "source_start_time_s": info.get("xmin_s", 0) + start / rate}
 
 
+def _check_continuous(info: dict, start: int, stop: int) -> None:
+    if info["reader"] == "scipy-eeglab":
+        selected = info.get("selected_epoch") or 0
+        if any(start < cut < stop for cut in _boundary_cuts(info).get(selected, ())):
+            raise ValueError("Selected window crosses an EEGLAB boundary/discontinuity; choose a window within one continuous segment")
+
+
+def _sample_window(info: dict, n: int, sample_range) -> tuple[int, int, dict]:
+    if not isinstance(sample_range, (tuple, list)) or len(sample_range) != 2:
+        raise ValueError("sample_range must be (start, stop) source sample indices")
+    start, stop = (_integer(v, "sample_range index", 0) for v in sample_range)
+    if not 0 <= start < stop <= n:
+        raise ValueError("sample_range must be nonempty and inside the selected epoch/recording")
+    _check_continuous(info, start, stop)
+    return start, stop, {"start_sample_zero_based": start, "stop_sample_exclusive": stop,
+                        "sample_range": [start, stop], "selection": "exact_source_samples",
+                        "requested_window_start_ms": None, "requested_window_ms": None,
+                        "requested_max_seconds": None, "requested_duration_s": None,
+                        "selected_event": None, "event_occurrence": None,
+                        "source_start_time_s": info.get("xmin_s", 0) + start / info["source_sfreq_hz"]}
+
+
 def prepare_drive(recording: Path, montage_names: list[str], output: Path, *,
                   scale_uv: float = 100.0, csv_unit: str = "uV",
                   reference: str = "as_recorded", allow_extra_channels: bool = False,
                   max_seconds: float | None = None, epoch: int | None = None,
                   event_code: str | None = None, event_occurrence: int = 1,
-                  window_start_ms: int = 0, window_ms: int | None = None) -> dict:
+                  window_start_ms: int = 0, window_ms: int | None = None,
+                  sample_range: tuple[int, int] | None = None) -> dict:
     """Write RINGSEEG + <II(samples,28) + sample-major little-endian float64.
 
     montage_names contains exactly 28 signal channels, no geometry-only reference
@@ -408,6 +512,11 @@ def prepare_drive(recording: Path, montage_names: list[str], output: Path, *,
     Samples cover [0,N/fs) at k/1000; reported duration includes the final 1 ms
     integration interval. Polyphase FIR uses linear boundary extension. A window
     or preview limits the output to complete 1 ms intervals within its duration.
+    Exact ``sample_range=(start,stop)`` uses source indices without time rounding,
+    retaining all selected samples. It cannot be combined with event/time windows.
+    Independent segments produce ceil(N*1000/fs) output ticks; the last integration
+    interval can extend less than 1 ms beyond source duration. A one-sample segment
+    uses constant edge extension instead of undefined linear extrapolation.
     """
     recording, output = Path(recording), Path(output)
     if recording.resolve() == output.resolve():
@@ -418,6 +527,9 @@ def prepare_drive(recording: Path, montage_names: list[str], output: Path, *,
     scale = _number(scale_uv, "scale_uv", positive=True)
     if reference not in {"as_recorded", "average"}:
         raise ValueError("reference must be as_recorded or explicit average")
+    if sample_range is not None and (event_code is not None or event_occurrence != 1
+            or window_start_ms != 0 or window_ms is not None or max_seconds is not None):
+        raise ValueError("sample_range is mutually exclusive with event/time windows and max_seconds")
     if recording.suffix.lower() == ".set":
         values, info, sources = _read_eeglab(recording, epoch)
     else:
@@ -441,9 +553,12 @@ def prepare_drive(recording: Path, montage_names: list[str], output: Path, *,
         raise ValueError("Selected montage channels must be typed EEG")
     if {name.casefold() for name in info.get("bad_channels", [])} & {name.casefold() for name in names}:
         raise ValueError("Selected montage includes channels marked bad")
-    start, stop, window = _window(info, len(values), event_code=event_code,
-        event_occurrence=event_occurrence, window_start_ms=window_start_ms,
-        window_ms=window_ms, max_seconds=max_seconds, epoch=epoch)
+    if sample_range is None:
+        start, stop, window = _window(info, len(values), event_code=event_code,
+            event_occurrence=event_occurrence, window_start_ms=window_start_ms,
+            window_ms=window_ms, max_seconds=max_seconds, epoch=epoch)
+    else:
+        start, stop, window = _sample_window(info, len(values), sample_range)
     values = np.array(values[start:stop, picks], dtype=np.float64, copy=True)
     if values.ndim != 2 or values.shape[1] != CHANNELS or not np.isfinite(values).all():
         raise ValueError("Selected EEG data must be finite; bad/NaN segments are not interpolated")
@@ -455,9 +570,10 @@ def prepare_drive(recording: Path, montage_names: list[str], output: Path, *,
             float(ratio), TARGET_HZ / rate, rel_tol=1e-9, abs_tol=1e-12):
         raise ValueError("Sampling rate cannot be represented safely for 1000 Hz polyphase resampling")
     source_samples = len(values)
+    extension = "edge" if source_samples == 1 else "line"
     if ratio != 1:
         values = resample_poly(values, ratio.numerator, ratio.denominator, axis=0,
-                               window=("kaiser", 5.0), padtype="line")
+                               window=("kaiser", 5.0), padtype=extension)
     limit_s = window["requested_duration_s"]
     if limit_s is not None:
         values = values[:int(math.floor(limit_s * TARGET_HZ + 1e-9))]
@@ -492,7 +608,7 @@ def prepare_drive(recording: Path, montage_names: list[str], output: Path, *,
             "resampling": "scipy.signal.resample_poly" if ratio != 1 else "identity",
             "up": ratio.numerator, "down": ratio.denominator,
             "filter_window": ["kaiser", 5.0] if ratio != 1 else None,
-            "boundary_extension": "line" if ratio != 1 else None},
+            "boundary_extension": extension if ratio != 1 else None},
         "sources": [{"filename": p.name, "bytes": p.stat().st_size, "sha256": _sha256(p)} for p in sources],
         "output": str(output), "output_sha256": _sha256(output),
         "drive_min": float(drive.min()), "drive_max": float(drive.max())})
