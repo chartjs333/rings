@@ -50,13 +50,14 @@ def _sha(value, label):
     return value.lower()
 
 
-def discover(data_dir):
+def discover(data_dir, *, top_level_only=False):
     """Return accepted records and explicit issues, excluding every ambiguous ID.
 
     Result: records=[{participant_id,path}], issues=[{code,participant_id,
     paths,message}], set_files=N. IDs are uppercase for display and matched
     case-insensitively. A duplicate participant produces exactly one issue.
     Symlink directories are not traversed, and symlink files are not accepted.
+    With top_level_only=True, subdirectories are neither scanned nor reported.
     """
     root = Path(data_dir).expanduser().resolve()
     if not root.is_dir():
@@ -67,6 +68,8 @@ def discover(data_dir):
         raise ValueError(f"Cannot inventory EEG directory: {error}") from error
 
     for directory, dirs, files in os.walk(root, followlinks=False, onerror=traversal_error):
+        if top_level_only:
+            dirs.clear()
         dirs.sort(key=str.casefold)
         for name in list(dirs):
             path = Path(directory) / name

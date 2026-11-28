@@ -73,6 +73,24 @@ class OvernightPlanTests(unittest.TestCase):
         self.assertEqual({row["participant_id"] for row in result["issues"]}, {"DEMO001", "DEMO002"})
         self.assertTrue(all(row["code"] == "ambiguous_path" for row in result["issues"]))
 
+    def test_top_level_inventory_ignores_nested_backups_and_metadata(self):
+        originals = [self.source(f"DEMO00{i}_bp.set") for i in (1, 2)]
+        backups = self.root / "EEG_AI"
+        for original in originals:
+            self.source(original.name, backups)
+        self.source("._DEMO001_bp.set", backups)
+        result = planner.discover(self.root, top_level_only=True)
+        self.assertEqual(result["records"], [
+            dict(participant_id=f"DEMO00{i}", path=str(path.resolve()))
+            for i, path in enumerate(originals, 1)])
+        self.assertEqual(result["set_files"], 2)
+        self.assertEqual(result["issues"], [])
+        recursive = planner.discover(self.root)
+        self.assertEqual(recursive["records"], [])
+        self.assertEqual(recursive["set_files"], 5)
+        self.assertEqual(sorted(row["code"] for row in recursive["issues"]),
+                         ["duplicate_participant", "duplicate_participant", "unknown_filename"])
+
     def test_symlink_filename_is_not_an_identity_override(self):
         source = self.source("DEMO001_bp.set")
         try:

@@ -132,6 +132,17 @@ class OvernightCliTests(unittest.TestCase):
         self.assertEqual(snapshot(self.out / "participants"), before)
         self.assertEqual({row["status"] for row in self.status().values()}, {"complete"})
 
+    def test_top_level_queue_keeps_its_selected_scope_on_resume(self):
+        backup = self.data / "backup"
+        backup.mkdir()
+        source = self.data / "DEMO001_bp_01_40_dc.set"
+        shutil.copy2(source, backup / source.name)
+        self.run_queue("--top-level-only", "--plan")
+        self.assertEqual(self.status()["DEMO001"]["status"], "planned")
+        self.assertIn("different inputs/settings", self.run_queue("--plan", returncode=1).stderr)
+        self.run_queue("--top-level-only")
+        self.assertTrue(all(row["status"] == "complete" for row in self.status().values()))
+
     def test_missing_sidecar_does_not_stop_queue_and_repair_resumes(self):
         self.run_queue("--plan")
         missing = self.data / "DEMO001_bp_01_40_dc.fdt"

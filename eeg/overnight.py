@@ -218,7 +218,7 @@ def run(args):
     if settings.get("reference") != "as_recorded":
         raise ValueError("Use an as_recorded pilot for this queue")
     data = args.data_dir.resolve()
-    inventory = discover(data)
+    inventory = discover(data, top_level_only=args.top_level_only)
     wanted = args.participant.upper() if args.participant else None
     config = dict(first_seconds=args.first_seconds, channel_names=pilot["channel_names"],
                   graph_sha256=graph_hash, threads=args.threads, audio=args.audio,
@@ -236,7 +236,9 @@ def run(args):
         config_file = out / "queue.json"
         if config_file.exists():
             prior = read_json(config_file)
-            if prior["config"] != config or prior.get("data_dir") != str(data) or prior.get("participant") != wanted:
+            if (prior["config"] != config or prior.get("data_dir") != str(data)
+                    or prior.get("participant") != wanted
+                    or prior.get("top_level_only", False) != args.top_level_only):
                 raise ValueError("Existing queue has different inputs/settings; choose a new --out")
         elif any(p.name != ".queue.lock" for p in out.iterdir()):
             raise ValueError("Existing folder is not an EEG queue; choose a new --out")
@@ -274,6 +276,7 @@ def run(args):
                 remaining_ms += sum(t for i, t in enumerate(job["lengths"]) if i not in job["completed"])
         hours = remaining_ms / 1000 * rate / 3600
         write_json(config_file, dict(schema_version=1, config=config, participant=wanted, data_dir=str(data),
+                                     top_level_only=args.top_level_only,
                                      demo=next(iter(marks), False), estimated_remaining_compute_hours=hours,
                                      seconds_per_signal_second=rate, pilot=str(pilot["recording_dir"]),
                                      pilot_timings=pilot["baseline_fingerprints"], timing_notes=pilot["warnings"]))
@@ -299,6 +302,8 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--top-level-only", action="store_true",
+                        help="Use only SET files directly in --data-dir, skipping all subdirectories")
     parser.add_argument("--graph", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--pilot", type=Path, help="Pilot recording/result directory; default is latest completed local pilot")
