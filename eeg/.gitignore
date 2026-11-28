@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+*.class
+local/
+results/
+*.set
+*.fdt
+*.bdf
+*.edf
+*.fif
+*.vhdr
+*.vmrk
+*.eeg
