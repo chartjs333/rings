@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -184,7 +185,7 @@ def run(args, matrix_engine=None):
             if getattr(args, "cuda_library", None):
                 raise ValueError("--cuda-library selects the separate Java backend")
             java = [sys.executable, str(matrix_engine)]
-            base_config.update(backend="eeg2-csr-28", group_only=args.group_only, engine_sha256=file_hash(matrix_engine),
+            base_config.update(sparse_backend=os.environ.get("RINGS_EEG2_BACKEND", "ordered"), backend="eeg2-csr-28", group_only=args.group_only, engine_sha256=file_hash(matrix_engine),
                                kernel_sha256=file_hash(matrix_engine.with_name("matrix.cu")))
         else:
             java = compile_java(classes)

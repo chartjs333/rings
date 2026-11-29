@@ -2,6 +2,7 @@
 import argparse
 from contextlib import ExitStack
 import csv
+import os
 from pathlib import Path
 import struct
 import time
@@ -68,9 +69,20 @@ def simulate(args):
             args.drive.stat().st_size != 16 + samples*28*8):
         raise ValueError("Invalid EEG drive")
     drive = np.memmap(args.drive, "<f8", "r", offset=16, shape=(samples, 28))
+    backend = os.environ.get("RINGS_EEG2_BACKEND", "ordered")
+    if backend not in ("ordered", "cusparse"):
+        raise ValueError("Unknown RINGS_EEG2_BACKEND")
+    use_sparse = backend == "cusparse"
+    options = ("--fmad=false",) + (("-DUSE_PROJECTED_INPUT",) if use_sparse else ())
     kernel = cp.RawKernel(Path(__file__).with_name("matrix.cu").read_text(),
-                          "matrix_step", options=("--fmad=false",))
+                          "matrix_step", options=options)
     gpu_graph = tuple(cp.asarray(x) for x in (row, pre, weights))
+    if use_sparse:
+        from cupyx.scipy.sparse import csr_matrix
+        if len(pre) >= 2**31:
+            raise ValueError("cuSPARSE mode requires 32-bit CSR offsets")
+        matrix = csr_matrix((gpu_graph[2], gpu_graph[1], gpu_graph[0].astype(cp.int32)), shape=(n, n))
+    print(f"EEG2 backend: {backend}", flush=True)
     shape = (n, 28)
     old, new, phase, peak = (cp.zeros(shape, "d") for _ in range(4))
     peak_step, first, above = (cp.zeros(shape, "int64") for _ in range(3))
@@ -112,7 +124,8 @@ def simulate(args):
             over = cp.empty_like(sums, dtype=bool)
             for t in range(len(chunk)):
                 step = begin + t + 1
-                kernel(((n+7)//8,), (256,), (np.int32(n), *gpu_graph, old, new, phase,
+                incoming = cp.ascontiguousarray(matrix @ old) if use_sparse else old
+                kernel(((n+7)//8,), (256,), (np.int32(n), *gpu_graph, incoming, new, phase,
                        gate, inputs[t], np.int32(matches[0]), np.float64(args.threshold),
                        np.int32(args.min_duration_ms), np.int64(step), peak, peak_step,
                        first, above, run, longest))

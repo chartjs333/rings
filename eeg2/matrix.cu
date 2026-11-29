@@ -8,9 +8,13 @@ extern "C" __global__ void matrix_step(int nodes, const long long* row, const in
     int node = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     if (node >= nodes || lane >= 28) return;
     long long i = (long long)node * 28 + lane;
+#ifdef USE_PROJECTED_INPUT
+    double sum = old[i];
+#else
     double sum = 0;
     for (long long k = row[node]; k < row[node+1]; ++k)
         sum += weight[k] * old[(long long)pre[k] * 28 + lane];
+#endif
     double u = (node == stimulus ? input[lane] : 0.) + 0.4 * sum;
     const double pi = 3.141592653589793238462643383279502884;
     const double tau = 2. * pi;
