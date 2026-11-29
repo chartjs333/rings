@@ -186,6 +186,7 @@ def simulate_maps(cp, args, row, pre, weights, drive, stimulus):
     settings = (np.int32(stimulus), np.float64(args.threshold), np.int32(args.min_duration_ms))
     print("EEG2 backend: queue (maps only)", flush=True)
     start = time.perf_counter()
+    last_report = start
     for begin in range(0, samples, 256):
         chunk = drive[begin:begin+256]
         if not np.isfinite(chunk).all():
@@ -201,6 +202,13 @@ def simulate_maps(cp, args, row, pre, weights, drive, stimulus):
             old, new = new, old
         if invalid.get()[0]:
             raise ArithmeticError("Nonfinite RINGS state")
+        now = time.perf_counter()
+        if now - last_report >= 60:
+            done = begin + len(chunk)
+            remaining = (now - start) * (samples - done) / done
+            print(f"segment: {done / 1000:.1f}/{samples / 1000:.1f} EEG s, "
+                  f"estimated remaining: {remaining / 60:.1f} min", flush=True)
+            last_report = now
     elapsed = time.perf_counter() - start
     flags = (streak >= args.min_duration_ms).get().T
     write_response_flags(args.output, flags, samples, args.min_duration_ms, args.threshold)
