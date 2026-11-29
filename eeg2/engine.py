@@ -8,6 +8,8 @@ import time
 
 import numpy as np
 
+import events
+
 
 def graph(path):
     with path.open("rb") as f:
@@ -84,6 +86,12 @@ def simulate(args):
     with ExitStack() as stack:
         def writer(path):
             return csv.writer(stack.enter_context(open(path, "w", newline="", encoding="utf-8")))
+        journal = stack.enter_context(open(args.output.parent / "events.bin", "wb", buffering=1 << 20))
+        journal.write(events.HEADER.pack(events.MAGIC, n, 28, samples, args.threshold))
+        packed_size = (n * 28 + 7) // 8
+        previous_bits = cp.zeros(packed_size, dtype="uint8")
+        batch_size = 16
+        deltas = cp.empty((batch_size, packed_size), dtype="uint8")
         activity = stack.enter_context(open(prefix + ".activity.bin", "wb"))
         activity.write(struct.pack("<8sII", b"RINGSEGA", samples, 28))
         trace = writer(args.trace) if traced else None
@@ -104,7 +112,15 @@ def simulate(args):
                        first, above, run, longest))
                 old, new = new, old
                 cp.sum(old, axis=0, out=sums[t])
-                cp.any(old > args.threshold, axis=0, out=over[t])
+                active = old > args.threshold
+                cp.any(active, axis=0, out=over[t])
+                bits = cp.packbits(active.ravel())
+                slot = t % batch_size
+                deltas[slot] = previous_bits ^ bits
+                previous_bits = bits
+                if slot + 1 == batch_size or t + 1 == len(chunk):
+                    for offset, delta in enumerate(deltas[:slot+1].get()):
+                        events.write_step(journal, step - slot + offset, delta)
                 if trace:
                     values, phases, gates = (x[traced].get() for x in (old, phase, gate))
                     for c in range(28):
