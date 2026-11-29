@@ -36,6 +36,22 @@ def trace_indices(path, ids):
     return indices
 
 
+def write_topology(path, row, pre, flags):
+    """Write each selected CSR edge once, tagged with its 28 channel bits."""
+    masks = np.zeros(flags.shape[1], dtype="<u4")
+    for channel, active in enumerate(flags):
+        masks |= active.astype("<u4") << channel
+    with path.open("wb") as stream:
+        stream.write(b"EEG2EDGE")
+        for start in range(0, len(pre), 262144):
+            stop = min(start + 262144, len(pre))
+            indices = np.arange(start, stop, dtype="<u4")
+            posts = np.searchsorted(row, indices, side="right") - 1
+            common = masks[posts] & masks[pre[start:stop]]
+            selected = common != 0
+            np.column_stack((indices[selected], common[selected])).astype("<u4", copy=False).tofile(stream)
+
+
 def simulate(args):
     import cupy as cp
     ids, row, pre, weights = graph(args.graph)
@@ -116,13 +132,13 @@ def simulate(args):
         for c in range(28):
             summary.writerow((c, samples, flags[c].sum(), peak_sum[c], peak_at[c], integrated[c],
                               nonzero[c], active_steps[c], totals[-1,c], elapsed/28))
-        if args.responders_csv:
-            out = writer(args.responders_csv)
-            out.writerow("channel root_id peak_activity peak_step_ms first_qualified_step_ms above_threshold_ms longest_run_ms final_activity".split())
-            for c in range(28):
-                ix = np.flatnonzero(flags[c])
-                columns = [x[ix,c].get() for x in (peak, peak_step, first, above, longest, old)]
-                out.writerows((c, *values) for values in zip(ids[ix], *columns))
+        out = writer(args.responders_csv or args.output.parent / "responders.csv")
+        out.writerow("channel root_id peak_activity peak_step_ms first_qualified_step_ms above_threshold_ms longest_run_ms final_activity".split())
+        for c in range(28):
+            ix = np.flatnonzero(flags[c])
+            columns = [x[ix,c].get() for x in (peak, peak_step, first, above, longest, old)]
+            out.writerows((c, *values) for values in zip(ids[ix], *columns))
+        write_topology(args.output.parent / "topology.bin", row, pre, flags)
     print(f"EEG2: {samples} steps, 28 channels together, {elapsed:.3f} simulation seconds")
 
 
