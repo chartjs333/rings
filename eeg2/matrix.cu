@@ -1,4 +1,3 @@
-#include <math.h>
 // Each warp covers one CSR row. Its first 28 lanes own independent EEG columns.
 extern "C" __global__ void matrix_step(int nodes, const long long* row, const int* pre,
         const double* weight, const double* old, double* next, double* phase,
@@ -16,7 +15,7 @@ extern "C" __global__ void matrix_step(int nodes, const long long* row, const in
     const double pi = 3.141592653589793238462643383279502884;
     const double tau = 2. * pi;
     double raw = phase[i] + (tau * 10. * .001) + u * .001;
-    if (!isfinite(raw) || !isfinite(u)) { next[i] = NAN; return; }
+    if (!isfinite(raw) || !isfinite(u)) { next[i] = __longlong_as_double(0x7ff8000000000000LL); return; }
     double a = fabs(raw) <= 1048576. ? raw - tau * floor((raw + pi) * (1. / tau))
                                       : remainder(raw, tau);
     if (a < -pi) a += tau;

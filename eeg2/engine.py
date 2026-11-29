@@ -86,16 +86,18 @@ def simulate(args):
     with ExitStack() as stack:
         def writer(path):
             return csv.writer(stack.enter_context(open(path, "w", newline="", encoding="utf-8")))
-        journal = stack.enter_context(open(args.output.parent / "events.bin", "wb", buffering=1 << 20))
-        journal.write(events.HEADER.pack(events.MAGIC, n, 28, samples, args.threshold))
+        if not args.group_only:
+            journal = stack.enter_context(open(args.output.parent / "events.bin", "wb", buffering=1 << 20))
+            journal.write(events.HEADER.pack(events.MAGIC, n, 28, samples, args.threshold))
         amplitudes = None
         if args.record_amplitudes:
             amplitudes = stack.enter_context(open(args.output.parent / "amplitudes.bin", "wb", buffering=1 << 20))
             amplitudes.write(events.HEADER.pack(events.AMP_MAGIC, n, 28, samples, args.threshold))
-        packed_size = (n * 28 + 7) // 8
-        previous_bits = cp.zeros(packed_size, dtype="uint8")
-        batch_size = 16
-        deltas = cp.empty((batch_size, packed_size), dtype="uint8")
+        if not args.group_only:
+            packed_size = (n * 28 + 7) // 8
+            previous_bits = cp.zeros(packed_size, dtype="uint8")
+            batch_size = 16
+            deltas = cp.empty((batch_size, packed_size), dtype="uint8")
         activity = stack.enter_context(open(prefix + ".activity.bin", "wb"))
         activity.write(struct.pack("<8sII", b"RINGSEGA", samples, 28))
         trace = writer(args.trace) if traced else None
@@ -124,13 +126,14 @@ def simulate(args):
                     indices = cp.flatnonzero(changed)
                     if indices.size:
                         events.write_amplitudes(amplitudes, step, indices.get(), old.ravel()[indices].get())
-                bits = cp.packbits(active.ravel())
-                slot = t % batch_size
-                deltas[slot] = previous_bits ^ bits
-                previous_bits = bits
-                if slot + 1 == batch_size or t + 1 == len(chunk):
-                    for offset, delta in enumerate(deltas[:slot+1].get()):
-                        events.write_step(journal, step - slot + offset, delta)
+                if not args.group_only:
+                    bits = cp.packbits(active.ravel())
+                    slot = t % batch_size
+                    deltas[slot] = previous_bits ^ bits
+                    previous_bits = bits
+                    if slot + 1 == batch_size or t + 1 == len(chunk):
+                        for offset, delta in enumerate(deltas[:slot+1].get()):
+                            events.write_step(journal, step - slot + offset, delta)
                 if trace:
                     values, phases, gates = (x[traced].get() for x in (old, phase, gate))
                     for c in range(28):
@@ -164,7 +167,8 @@ def simulate(args):
             ix = np.flatnonzero(flags[c])
             columns = [x[ix,c].get() for x in (peak, peak_step, first, above, longest, old)]
             out.writerows((c, *values) for values in zip(ids[ix], *columns))
-        write_topology(args.output.parent / "topology.bin", row, pre, flags)
+        if not args.group_only:
+            write_topology(args.output.parent / "topology.bin", row, pre, flags)
     print(f"EEG2: {samples} steps, 28 channels together, {elapsed:.3f} simulation seconds")
 
 
@@ -172,7 +176,9 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     for key in ("graph", "drive", "output", "responders-csv", "trace", "trace-ids"):
         p.add_argument("--"+key, type=Path, required=key in ("graph","drive","output"))
-    p.add_argument("--record-amplitudes", action="store_true")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--group-only", action="store_true")
+    modes.add_argument("--record-amplitudes", action="store_true")
     p.add_argument("--threads", type=int)
     p.add_argument("--stimulus", required=True)
     p.add_argument("--threshold", type=float, required=True)

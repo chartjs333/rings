@@ -184,7 +184,7 @@ def run(args, matrix_engine=None):
             if getattr(args, "cuda_library", None):
                 raise ValueError("--cuda-library selects the separate Java backend")
             java = [sys.executable, str(matrix_engine)]
-            base_config.update(backend="eeg2-csr-28", engine_sha256=file_hash(matrix_engine),
+            base_config.update(backend="eeg2-csr-28", group_only=args.group_only, engine_sha256=file_hash(matrix_engine),
                                kernel_sha256=file_hash(matrix_engine.with_name("matrix.cu")))
         else:
             java = compile_java(classes)
@@ -216,6 +216,8 @@ def run(args, matrix_engine=None):
                 cmd = [*java,"--graph",str(graph),"--drive",str(drive),"--stimulus",args.stimulus,
                        "--threads",str(args.threads),"--threshold",str(args.threshold),
                        "--min-duration-ms",str(args.min_duration_ms),"--output",str(stage/"run")]
+                if matrix_engine and args.group_only:
+                    cmd.append("--group-only")
                 if matrix_engine and getattr(args, "record_amplitudes", False):
                     cmd.append("--record-amplitudes")
                 if args.responders_csv:
@@ -265,7 +267,9 @@ def main(matrix_engine=None):
     p.add_argument("--epoch",type=int,help="Zero-based index for epoched EEGLAB files")
     p.add_argument("--stimulus",default="720575940624963786")
     if matrix_engine:
-        p.add_argument("--record-amplitudes", action="store_true",
+        modes = p.add_mutually_exclusive_group()
+        modes.add_argument("--group-only", action="store_true", help="Skip events.bin and topology.bin for group analysis")
+        modes.add_argument("--record-amplitudes", action="store_true",
                        help="Save float64 amplitude changes during threshold-active intervals")
     p.add_argument("--cuda-library", type=Path, help="Use the RINGS CUDA JNI library for EEG updates")
     p.add_argument("--threads",type=int,default=4)
