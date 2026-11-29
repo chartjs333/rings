@@ -1,0 +1,137 @@
+"""Batched float64 EEG engine; invoked inside the recording staging directory."""
+import argparse
+from contextlib import ExitStack
+import csv
+from pathlib import Path
+import struct
+import time
+
+import numpy as np
+
+
+def graph(path):
+    with path.open("rb") as f:
+        magic, n, m = struct.unpack("<8sQQ", f.read(24))
+        if magic != b"RINGSCSR" or not 0 < n < 2**31 or path.stat().st_size != 32 + 16*n + 12*m:
+            raise ValueError("Invalid graph header or length")
+        ids, row, pre, weights = (np.fromfile(f, dtype, count) for dtype, count in
+                                  [("<u8", n), ("<i8", n+1), ("<i4", m), ("<f8", m)])
+    if (row[0] or row[-1] != m or np.any(row[1:] < row[:-1]) or
+            np.any(pre < 0) or np.any(pre >= n) or not np.isfinite(weights).all()):
+        raise ValueError("Invalid CSR entries")
+    return ids, row, pre, weights
+
+
+def trace_indices(path, ids):
+    if path is None:
+        return []
+    lines = [line.strip() for line in path.read_text(encoding="utf-8").splitlines()]
+    keys = [s for s in lines if s and not s.startswith("#")]
+    if not keys or not all(s.isascii() and s.isdecimal() for s in keys):
+        raise ValueError("Invalid trace IDs")
+    index = {int(v): i for i, v in enumerate(ids)}
+    indices = [index[int(s)] for s in keys]
+    if len(set(indices)) != len(indices):
+        raise ValueError("Duplicate trace ID")
+    return indices
+
+
+def simulate(args):
+    import cupy as cp
+    ids, row, pre, weights = graph(args.graph)
+    n = len(ids)
+    matches = np.flatnonzero(ids == int(args.stimulus))
+    if len(matches) != 1:
+        raise ValueError("Expected one stimulus root")
+    traced = trace_indices(args.trace_ids, ids)
+    with args.drive.open("rb") as f:
+        magic, samples, channels = struct.unpack("<8sII", f.read(16))
+    if (magic != b"RINGSEEG" or channels != 28 or samples < 1 or
+            args.drive.stat().st_size != 16 + samples*28*8):
+        raise ValueError("Invalid EEG drive")
+    drive = np.memmap(args.drive, "<f8", "r", offset=16, shape=(samples, 28))
+    kernel = cp.RawKernel(Path(__file__).with_name("matrix.cu").read_text(),
+                          "matrix_step", options=("--fmad=false",))
+    gpu_graph = tuple(cp.asarray(x) for x in (row, pre, weights))
+    shape = (n, 28)
+    old, new, phase, peak = (cp.zeros(shape, "d") for _ in range(4))
+    peak_step, first, above = (cp.zeros(shape, "int64") for _ in range(3))
+    run, longest = (cp.zeros(shape, "int32") for _ in range(2))
+    gate = cp.empty(shape, "uint8")
+    peak_sum = np.zeros(28)
+    peak_at = np.zeros(28, dtype=np.int64)
+    integrated = np.zeros(28)
+    nonzero = np.zeros(28, dtype=np.int64)
+    active_steps = np.zeros_like(nonzero)
+    start = time.perf_counter()
+    prefix = str(args.output)
+    with ExitStack() as stack:
+        def writer(path):
+            return csv.writer(stack.enter_context(open(path, "w", newline="", encoding="utf-8")))
+        activity = stack.enter_context(open(prefix + ".activity.bin", "wb"))
+        activity.write(struct.pack("<8sII", b"RINGSEGA", samples, 28))
+        trace = writer(args.trace) if traced else None
+        if trace:
+            trace.writerow("channel step_ms root_id activity phase gate".split())
+        for begin in range(0, samples, 256):
+            chunk = drive[begin:begin+256]
+            if not np.isfinite(chunk).all():
+                raise ValueError("Nonfinite EEG input")
+            inputs = cp.asarray(chunk)
+            sums = cp.empty((len(chunk), 28), dtype="d")
+            over = cp.empty_like(sums, dtype=bool)
+            for t in range(len(chunk)):
+                step = begin + t + 1
+                kernel(((n+7)//8,), (256,), (np.int32(n), *gpu_graph, old, new, phase,
+                       gate, inputs[t], np.int32(matches[0]), np.float64(args.threshold),
+                       np.int32(args.min_duration_ms), np.int64(step), peak, peak_step,
+                       first, above, run, longest))
+                old, new = new, old
+                cp.sum(old, axis=0, out=sums[t])
+                cp.any(old > args.threshold, axis=0, out=over[t])
+                if trace:
+                    values, phases, gates = (x[traced].get() for x in (old, phase, gate))
+                    for c in range(28):
+                        for j, i in enumerate(traced):
+                            trace.writerow((c, step, ids[i], values[j,c], phases[j,c], gates[j,c]))
+            totals = sums.get()
+            if not np.isfinite(totals).all():
+                raise ArithmeticError("Nonfinite aggregate activity")
+            activity.write(totals.astype("<f8", copy=False).tobytes())
+            active_steps += over.get().sum(axis=0)
+            for t, total in enumerate(totals):
+                peak_at[total > peak_sum] = begin + t + 1
+                np.maximum(peak_sum, total, out=peak_sum)
+                integrated += total * .001
+                nonzero += total > 0
+        if not np.isfinite(integrated).all():
+            raise ArithmeticError("Nonfinite activity integral")
+        elapsed = time.perf_counter() - start
+        flags = (first != 0).get().T
+        with open(prefix + ".responses.bin", "wb") as out:
+            out.write(struct.pack("<8sIIIId", b"RINGSEGR", n, 28, samples, args.min_duration_ms, args.threshold))
+            out.write(flags.astype("uint8").tobytes())
+        summary = writer(prefix + ".metrics.csv")
+        summary.writerow("channel samples qualifying_nodes peak_aggregate_activity peak_aggregate_step_ms integrated_activity_seconds nonzero_activity_samples above_threshold_samples final_aggregate_activity simulation_seconds".split())
+        for c in range(28):
+            summary.writerow((c, samples, flags[c].sum(), peak_sum[c], peak_at[c], integrated[c],
+                              nonzero[c], active_steps[c], totals[-1,c], elapsed/28))
+        if args.responders_csv:
+            out = writer(args.responders_csv)
+            out.writerow("channel root_id peak_activity peak_step_ms first_qualified_step_ms above_threshold_ms longest_run_ms final_activity".split())
+            for c in range(28):
+                ix = np.flatnonzero(flags[c])
+                columns = [x[ix,c].get() for x in (peak, peak_step, first, above, longest, old)]
+                out.writerows((c, *values) for values in zip(ids[ix], *columns))
+    print(f"EEG2: {samples} steps, 28 channels together, {elapsed:.3f} simulation seconds")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    for key in ("graph", "drive", "output", "responders-csv", "trace", "trace-ids"):
+        p.add_argument("--"+key, type=Path, required=key in ("graph","drive","output"))
+    p.add_argument("--threads", type=int)
+    p.add_argument("--stimulus", required=True)
+    p.add_argument("--threshold", type=float, required=True)
+    p.add_argument("--min-duration-ms", type=int, required=True)
+    simulate(p.parse_args())

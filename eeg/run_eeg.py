@@ -8,6 +8,7 @@ import math
 from pathlib import Path
 import re
 import shutil
+import sys
 import subprocess
 import tempfile
 
@@ -143,7 +144,7 @@ def prepare_montage(args, out):
         return montage, metadata["csv_sha256"]
 
 
-def run(args):
+def run(args, matrix_engine=None):
     if not math.isfinite(args.scale_uv) or args.scale_uv <= 0 or not math.isfinite(args.threshold) or args.threshold < 0:
         raise ValueError("Invalid input scale or response threshold")
     if not 1 <= args.threads <= 1024 or args.min_duration_ms < 1:
@@ -179,7 +180,14 @@ def run(args):
         base_config["trigger_codebook_sha256"] = trigger_info["sha256"]
     n_seen, ref_seen = None, None
     with tempfile.TemporaryDirectory(prefix="rings-eeg-java-") as classes:
-        java = compile_java(classes)
+        if matrix_engine:
+            if getattr(args, "cuda_library", None):
+                raise ValueError("--cuda-library selects the separate Java backend")
+            java = [sys.executable, str(matrix_engine)]
+            base_config.update(backend="eeg2-csr-28", engine_sha256=file_hash(matrix_engine),
+                               kernel_sha256=file_hash(matrix_engine.with_name("matrix.cu")))
+        else:
+            java = compile_java(classes)
         if getattr(args, "cuda_library", None):
             library = args.cuda_library.resolve(strict=True)
             base_config["cuda_library_sha256"] = file_hash(library)
@@ -236,7 +244,7 @@ def run(args):
     print(f"Completed: {out}",flush=True)
 
 
-def main():
+def main(matrix_engine=None):
     p=argparse.ArgumentParser(description=__doc__)
     mode=p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--manifest",type=Path); mode.add_argument("--recording",type=Path)
@@ -264,7 +272,7 @@ def main():
     p.add_argument("--demo",action="store_true",help="Mark synthetic inputs as demonstration data")
     args=p.parse_args()
     try:
-        run(args)
+        run(args, matrix_engine)
     except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as error:
         p.exit(1, f"EEG: {error}\n")
 
