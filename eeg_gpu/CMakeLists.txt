@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.24)
+project(rings_eeg_cuda LANGUAGES CXX CUDA)
+find_package(JNI REQUIRED)
+add_library(rings_eeg_cuda SHARED eeg_step.cu)
+target_include_directories(rings_eeg_cuda PRIVATE ${JNI_INCLUDE_DIRS})
+set_target_properties(rings_eeg_cuda PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED YES)
+target_compile_options(rings_eeg_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>)

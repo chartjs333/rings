@@ -180,6 +180,10 @@ def run(args):
     n_seen, ref_seen = None, None
     with tempfile.TemporaryDirectory(prefix="rings-eeg-java-") as classes:
         java = compile_java(classes)
+        if getattr(args, "cuda_library", None):
+            library = args.cuda_library.resolve(strict=True)
+            base_config["cuda_library_sha256"] = file_hash(library)
+            java.insert(1, "-Drings.eeg.cuda=" + str(library))
         for k, row in enumerate(rows,1):
             rid = row["recording_id"]
             print(f"Recording {k}/{len(rows)}: {rid}", flush=True)
@@ -250,6 +254,7 @@ def main():
     p.add_argument("--window-start-ms",type=int,default=0); p.add_argument("--window-ms",type=int)
     p.add_argument("--epoch",type=int,help="Zero-based index for epoched EEGLAB files")
     p.add_argument("--stimulus",default="720575940624963786")
+    p.add_argument("--cuda-library", type=Path, help="Use the RINGS CUDA JNI library for EEG updates")
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--threshold",type=float,default=.001); p.add_argument("--min-duration-ms",type=int,default=5)
     p.add_argument("--audio",action="store_true"); p.add_argument("--spread-cents",type=float,default=50)

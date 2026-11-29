@@ -71,6 +71,54 @@ public final class EegSimulation {
         out.writeLong(Long.reverseBytes(Double.doubleToRawLongBits(value)));
     }
 
+    // Optional JNI backend. The host retains the original metric and output code.
+    private static native long cudaCreate(long[] row, int[] pre, double[] weight);
+    private static native void cudaStep(long context, int stimulus, double input,
+            double increment, double gain, double dt, double coupling, double width,
+            double[] activity, double[] phase, byte[] gate);
+    private static native void cudaFree(long context);
+
+    static final class Stepper implements AutoCloseable {
+        final RingsBenchmark.Config config = RingsBenchmark.Config.defaults();
+        final RingsBenchmark.Network cpu;
+        final long device;
+        final int stimulus;
+        final double[] external;
+        double[] activity, phase;
+        byte[] gate;
+
+        Stepper(RingsBenchmark.Graph graph, int stimulus, int threads, boolean trace) {
+            this.stimulus = stimulus;
+            if (System.getProperty("rings.eeg.cuda") == null) {
+                cpu = new RingsBenchmark.Network(graph, config, threads, "platform");
+                external = new double[graph.size()];
+                device = 0;
+            } else {
+                graph.validate();
+                cpu = null;
+                external = null;
+                activity = new double[graph.size()];
+                phase = trace ? new double[graph.size()] : null;
+                gate = trace ? new byte[graph.size()] : null;
+                device = cudaCreate(graph.row(), graph.pre(), graph.weight());
+            }
+        }
+        void step(double input) {
+            if (cpu != null) {
+                external[stimulus] = input;
+                cpu.step(external);
+                activity = cpu.activity; phase = cpu.phase; gate = cpu.gate;
+            } else {
+                cudaStep(device, stimulus, input, 2 * RingsBenchmark.PI * config.hz() * config.dt(),
+                        config.gain(), config.dt(), config.coupling(), config.width(), activity, phase, gate);
+            }
+        }
+        public void close() {
+            if (cpu != null) cpu.close();
+            else cudaFree(device);
+        }
+    }
+
     static final class CellMetrics {
         final double[] peak;
         final long[] peakStep, firstQualified, aboveMs;
@@ -199,16 +247,13 @@ public final class EegSimulation {
                 for (int channel = 0; channel < CHANNELS; channel++) {
                     System.err.printf(Locale.ROOT, "EEG channel %d/%d, %d ms%n", channel + 1, CHANNELS, drive.samples);
                     CellMetrics cells = new CellMetrics(graph.size(), threshold, minimum);
-                    double[] external = new double[graph.size()];
                     double peakSum = 0, integrated = 0, finalSum = 0;
                     long peakSumStep = 0, nonzeroSamples = 0, aboveSamples = 0;
                     long start = System.nanoTime();
-                    try (RingsBenchmark.Network net = new RingsBenchmark.Network(graph,
-                            RingsBenchmark.Config.defaults(), threads, "platform")) {
+                    try (Stepper net = new Stepper(graph, stimulus, threads, traceOut != null)) {
                         for (long sample = 0; sample < drive.samples; sample++) {
                             long step = sample + 1;
-                            external[stimulus] = drive.get(sample, channel);
-                            net.step(external);
+                            net.step(drive.get(sample, channel));
                             double sum = 0; boolean anyAbove = false;
                             for (int i = 0; i < graph.size(); i++) {
                                 double value = net.activity[i];
@@ -313,6 +358,8 @@ public final class EegSimulation {
     }
 
     public static void main(String[] args) throws Exception {
+        String library = System.getProperty("rings.eeg.cuda");
+        if (library != null) System.load(library);
         if (args.length == 1 && args[0].equals("--self-test")) { selfTest(); return; }
         Map<String,String> options = new HashMap<>();
         Set<String> allowed = Set.of("--graph","--drive","--stimulus","--threads","--threshold",
