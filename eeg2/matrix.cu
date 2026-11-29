@@ -1,3 +1,18 @@
+#ifndef RINGS_PHASE_HELPER
+#define RINGS_PHASE_HELPER
+__device__ inline double rings_phase(double previous, double u) {
+    const double pi = 3.141592653589793238462643383279502884;
+    const double tau = 2. * pi;
+    double raw = previous + (tau * 10. * .001) + u * .001;
+    if (!isfinite(raw) || !isfinite(u)) return __longlong_as_double(0x7ff8000000000000LL);
+    double a = fabs(raw) <= 1048576. ? raw - tau * floor((raw + pi) * (1. / tau))
+                                      : remainder(raw, tau);
+    if (a < -pi) a += tau;
+    if (a >= pi) a -= tau;
+    return a;
+}
+#endif
+
 // Each warp covers one CSR row. Its first 28 lanes own independent EEG columns.
 extern "C" __global__ void matrix_step(int nodes, const long long* row, const int* pre,
         const double* weight, const double* old, double* next, double* phase,
@@ -30,16 +45,10 @@ extern "C" __global__ void matrix_step(int nodes, const long long* row, const in
     }
 #endif
     double u = (node == stimulus ? input[lane] : 0.) + 0.4 * sum;
-    const double pi = 3.141592653589793238462643383279502884;
-    const double tau = 2. * pi;
-    double raw = phase[i] + (tau * 10. * .001) + u * .001;
-    if (!isfinite(raw) || !isfinite(u)) { next[i] = __longlong_as_double(0x7ff8000000000000LL); return; }
-    double a = fabs(raw) <= 1048576. ? raw - tau * floor((raw + pi) * (1. / tau))
-                                      : remainder(raw, tau);
-    if (a < -pi) a += tau;
-    if (a >= pi) a -= tau;
+    double a = rings_phase(phase[i], u);
+    if (!isfinite(a)) { next[i] = a; return; }
     phase[i] = a;
-    gate[i] = fabs(a) <= pi/2.;
+    gate[i] = fabs(a) <= 3.141592653589793238462643383279502884/2.;
     double value = gate[i] && u > 0. ? u : 0.;
     next[i] = value;
     if (value > peak[i]) { peak[i] = value; peak_step[i] = step; }

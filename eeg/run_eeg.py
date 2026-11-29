@@ -146,6 +146,15 @@ def prepare_montage(args, out):
 
 
 def run(args, matrix_engine=None):
+    maps_only = bool(matrix_engine and getattr(args, "maps_only", False))
+    backend = os.environ.get("RINGS_EEG2_BACKEND", "queue" if maps_only else "ordered")
+    if maps_only:
+        if backend != "queue":
+            raise ValueError("--maps-only requires RINGS_EEG2_BACKEND=queue or an unset backend")
+        if (args.audio or args.trace_ids or args.responders_csv or args.record_amplitudes
+                or args.profile_silence or args.profile_queue):
+            raise ValueError("--maps-only produces response flags only; omit audio, trace, "
+                             "responders CSV, amplitude and profiling options")
     if not math.isfinite(args.scale_uv) or args.scale_uv <= 0 or not math.isfinite(args.threshold) or args.threshold < 0:
         raise ValueError("Invalid input scale or response threshold")
     if not 1 <= args.threads <= 1024 or args.min_duration_ms < 1:
@@ -154,7 +163,7 @@ def run(args, matrix_engine=None):
         raise ValueError("Invalid carrier or detuning range")
     if args.event_occurrence < 1 or (args.window_ms is not None and args.window_ms < args.min_duration_ms):
         raise ValueError("Invalid event occurrence or window shorter than the response criterion")
-    if matrix_engine and getattr(args, "profile_queue", False) and os.environ.get("RINGS_EEG2_BACKEND") not in ("queue", "delta"):
+    if matrix_engine and getattr(args, "profile_queue", False) and backend not in ("queue", "delta"):
         raise ValueError("--profile-queue requires queue or delta backend")
     rows = recordings(args)
     for r in rows:
@@ -170,7 +179,8 @@ def run(args, matrix_engine=None):
     out = args.out.resolve()
     montage, montage_hash = prepare_montage(args, out)
     channels = list(montage.channels)
-    write_mapping_csv(montage,out/"electrode_mapping.csv",carrier_hz=args.carrier_hz,spread_cents=args.spread_cents)
+    if not maps_only:
+        write_mapping_csv(montage,out/"electrode_mapping.csv",carrier_hz=args.carrier_hz,spread_cents=args.spread_cents)
     base_config = dict(stimulus=args.stimulus, threshold=args.threshold, min_duration_ms=args.min_duration_ms,
                        scale_uv=args.scale_uv, reference=args.reference, csv_unit=args.csv_unit,
                        event_code=args.event_code, event_occurrence=args.event_occurrence,
@@ -187,8 +197,10 @@ def run(args, matrix_engine=None):
             if getattr(args, "cuda_library", None):
                 raise ValueError("--cuda-library selects the separate Java backend")
             java = [sys.executable, str(matrix_engine)]
-            base_config.update(sparse_backend=os.environ.get("RINGS_EEG2_BACKEND", "ordered"), backend="eeg2-csr-28", group_only=args.group_only, engine_sha256=file_hash(matrix_engine),
+            base_config.update(sparse_backend=backend, backend="eeg2-csr-28", group_only=args.group_only or maps_only, engine_sha256=file_hash(matrix_engine),
                                kernel_sha256=file_hash(matrix_engine.with_name("matrix.cu")))
+            if maps_only:
+                base_config.update(maps_only=True, maps_kernel_sha256=file_hash(matrix_engine.with_name("maps.cu")))
         else:
             java = compile_java(classes)
         if getattr(args, "cuda_library", None):
@@ -223,7 +235,9 @@ def run(args, matrix_engine=None):
                     cmd.append("--profile-queue")
                 if matrix_engine and args.profile_silence:
                     cmd.append("--profile-silence")
-                if matrix_engine and args.group_only:
+                if maps_only:
+                    cmd.append("--maps-only")
+                elif matrix_engine and args.group_only:
                     cmd.append("--group-only")
                 if matrix_engine and getattr(args, "record_amplitudes", False):
                     cmd.append("--record-amplitudes")
@@ -277,6 +291,7 @@ def main(matrix_engine=None):
         modes = p.add_mutually_exclusive_group()
         p.add_argument("--profile-queue", action="store_true", help="Measure queue GPU stages with CUDA events")
         p.add_argument("--profile-silence", action="store_true", help="Count exactly silent source nodes and outgoing edges per step")
+        p.add_argument("--maps-only", action="store_true", help="Compute just the threshold response flags needed for group reports on the queue backend")
         modes.add_argument("--group-only", action="store_true", help="Skip events.bin and topology.bin for group analysis")
         modes.add_argument("--record-amplitudes", action="store_true",
                        help="Save float64 amplitude changes during threshold-active intervals")

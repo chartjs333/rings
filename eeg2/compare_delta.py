@@ -46,7 +46,7 @@ def chunks(left, right, dtype, count):
         raise ValueError(f"Unexpected trailing data in {left.name} or {right.name}")
 
 
-def compare(reference, candidate):
+def compare(reference, candidate, *, maps_only=False):
     ref, test = metadata(reference), metadata(candidate)
     for key in ("recording_id", "participant_id", "group", "split", "graph_sha256",
                 "drive_sha256", "channel_names", "samples"):
@@ -69,6 +69,11 @@ def compare(reference, candidate):
             missing += int(np.count_nonzero(a > b))
             gained += int(np.count_nonzero(a < b))
 
+    result = dict(recording=reference.name, response_flags_different=missing + gained,
+                  reference_only=missing, candidate_only=gained)
+    if maps_only:
+        return result
+
     largest = 0.0
     with (reference / "run.activity.bin").open("rb") as left, (candidate / "run.activity.bin").open("rb") as right:
         if checked_header(left, right, ACTIVITY) != (b"RINGSEGA", steps, channels):
@@ -78,12 +83,13 @@ def compare(reference, candidate):
                 raise ValueError(f"{reference.name}: non-finite aggregate activity")
             largest = max(largest, float(np.abs(a - b).max()))
 
-    return dict(recording=reference.name, response_flags_different=missing + gained,
-                reference_only=missing, candidate_only=gained, max_abs_aggregate_difference=largest)
+    result["max_abs_aggregate_difference"] = largest
+    return result
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(*, maps_only=False):
+    description = "Verify EEG2 response maps for matched recordings." if maps_only else __doc__
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--reference", type=Path, required=True)
     parser.add_argument("--candidate", type=Path, required=True)
     args = parser.parse_args()
@@ -93,8 +99,13 @@ def main():
         refs, tests = recordings(args.reference), recordings(args.candidate)
         if refs.keys() != tests.keys():
             raise ValueError(f"Recording sets differ: {sorted(refs.keys() ^ tests.keys())}")
+        differences = 0
         for rid in sorted(refs):
-            print(json.dumps(compare(refs[rid], tests[rid]), allow_nan=False))
+            result = compare(refs[rid], tests[rid], maps_only=maps_only)
+            print(json.dumps(result, allow_nan=False))
+            differences += result["response_flags_different"]
+        if maps_only and differences:
+            parser.exit(1, f"Response maps differ at {differences} channel-node pairs across recordings.\n")
     except (OSError, KeyError, ValueError) as error:
         parser.exit(1, f"Comparison failed: {error}\n")
 

@@ -150,6 +150,63 @@ class ChangeQueue:
                               self.refresh, (self.blocks,), (256,), args)
 
 
+def write_response_flags(prefix, flags, samples, minimum, threshold):
+    channels, nodes = flags.shape
+    with open(str(prefix) + ".responses.bin", "wb") as out:
+        out.write(struct.pack("<8sIIIId", b"RINGSEGR", nodes, channels, samples, minimum, threshold))
+        np.asarray(flags, dtype=np.uint8).tofile(out)
+
+
+def simulate_maps(cp, args, row, pre, weights, drive, stimulus):
+    from scipy.sparse import csr_matrix
+    samples, channels = drive.shape
+    nodes = len(row) - 1
+    if not 1 <= args.min_duration_ms <= np.iinfo(np.int32).max:
+        raise ValueError("Invalid response duration")
+    shape = (nodes, channels)
+    source = (Path(__file__).with_name("matrix.cu").read_text() + "\n" +
+              Path(__file__).with_name("maps.cu").read_text())
+    step = cp.RawKernel(source, "maps_step", options=("--fmad=false",))
+    deliver = cp.RawKernel(source, "maps_deliver", options=("--fmad=false",))
+    # Every outgoing entry carries the position of that same edge in the original CSR.
+    outgoing = csr_matrix((np.arange(len(pre), dtype=np.int64), pre, row),
+                          shape=(nodes, nodes)).tocsc()
+    out_graph = (cp.asarray(outgoing.indptr, dtype=cp.int64),
+                 cp.asarray(outgoing.indices, dtype=cp.int32), cp.asarray(outgoing.data))
+    del outgoing
+    incoming = tuple(cp.asarray(x) for x in (row, pre, weights))
+    old, new, phase, cached = (cp.zeros(shape, dtype=cp.float64) for _ in range(4))
+    streak = cp.zeros(shape, dtype=cp.int32)
+    dirty = cp.zeros(nodes, dtype=cp.uint32)
+    occupied = cp.zeros((len(pre) + 31) // 32, dtype=cp.uint32)
+    events_buffer = cp.empty((nodes, 4), dtype=cp.int32)
+    count = cp.empty(1, dtype=cp.int32)
+    invalid = cp.zeros(1, dtype=cp.int32)
+    blocks = (nodes + 7) // 8
+    settings = (np.int32(stimulus), np.float64(args.threshold), np.int32(args.min_duration_ms))
+    print("EEG2 backend: queue (maps only)", flush=True)
+    start = time.perf_counter()
+    for begin in range(0, samples, 256):
+        chunk = drive[begin:begin+256]
+        if not np.isfinite(chunk).all():
+            raise ValueError("Nonfinite EEG input")
+        inputs = cp.asarray(chunk)
+        for t in range(len(chunk)):
+            count.fill(0)
+            step((blocks,), (256,), (np.int32(nodes), *incoming, old, new, phase, inputs[t],
+                                      *settings, streak, dirty, occupied, cached, count, events_buffer, invalid))
+            if begin + t + 1 < samples:
+                deliver((min(blocks, 256),), (256,),
+                        (count, events_buffer, *out_graph, dirty, occupied))
+            old, new = new, old
+        if invalid.get()[0]:
+            raise ArithmeticError("Nonfinite RINGS state")
+    elapsed = time.perf_counter() - start
+    flags = (streak >= args.min_duration_ms).get().T
+    write_response_flags(args.output, flags, samples, args.min_duration_ms, args.threshold)
+    print(f"EEG2: {samples} steps, 28 channels together, {elapsed:.3f} simulation seconds")
+
+
 def simulate(args):
     import cupy as cp
     ids, row, pre, weights = graph(args.graph)
@@ -164,6 +221,13 @@ def simulate(args):
             args.drive.stat().st_size != 16 + samples*28*8):
         raise ValueError("Invalid EEG drive")
     drive = np.memmap(args.drive, "<f8", "r", offset=16, shape=(samples, 28))
+    if getattr(args, "maps_only", False):
+        if os.environ.get("RINGS_EEG2_BACKEND", "queue") != "queue":
+            raise ValueError("--maps-only requires the queue backend")
+        if args.profile_queue or args.profile_silence or args.trace_ids or args.trace or args.responders_csv:
+            raise ValueError("--maps-only produces response flags without profiles or detailed traces")
+        simulate_maps(cp, args, row, pre, weights, drive, matches[0])
+        return
     backend = os.environ.get("RINGS_EEG2_BACKEND", "ordered")
     if backend not in ("ordered", "cusparse", "queue", "delta"):
         raise ValueError("Unknown RINGS_EEG2_BACKEND")
@@ -310,9 +374,7 @@ def simulate(args):
             raise ArithmeticError("Nonfinite activity integral")
         elapsed = time.perf_counter() - start
         flags = (first != 0).get().T
-        with open(prefix + ".responses.bin", "wb") as out:
-            out.write(struct.pack("<8sIIIId", b"RINGSEGR", n, 28, samples, args.min_duration_ms, args.threshold))
-            out.write(flags.astype("uint8").tobytes())
+        write_response_flags(args.output, flags, samples, args.min_duration_ms, args.threshold)
         summary = writer(prefix + ".metrics.csv")
         summary.writerow("channel samples qualifying_nodes peak_aggregate_activity peak_aggregate_step_ms integrated_activity_seconds nonzero_activity_samples above_threshold_samples final_aggregate_activity simulation_seconds".split())
         for c in range(28):
@@ -343,6 +405,7 @@ if __name__ == "__main__":
     p.add_argument("--profile-queue", action="store_true")
     p.add_argument("--profile-silence", action="store_true")
     modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--maps-only", action="store_true")
     modes.add_argument("--group-only", action="store_true")
     modes.add_argument("--record-amplitudes", action="store_true")
     p.add_argument("--threads", type=int)
