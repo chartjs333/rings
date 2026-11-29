@@ -217,6 +217,8 @@ def run(args, matrix_engine=None):
                 cmd = [*java,"--graph",str(graph),"--drive",str(drive),"--stimulus",args.stimulus,
                        "--threads",str(args.threads),"--threshold",str(args.threshold),
                        "--min-duration-ms",str(args.min_duration_ms),"--output",str(stage/"run")]
+                if matrix_engine and args.profile_silence:
+                    cmd.append("--profile-silence")
                 if matrix_engine and args.group_only:
                     cmd.append("--group-only")
                 if matrix_engine and getattr(args, "record_amplitudes", False):
@@ -269,6 +271,7 @@ def main(matrix_engine=None):
     p.add_argument("--stimulus",default="720575940624963786")
     if matrix_engine:
         modes = p.add_mutually_exclusive_group()
+        p.add_argument("--profile-silence", action="store_true", help="Count exactly silent source nodes and outgoing edges per step")
         modes.add_argument("--group-only", action="store_true", help="Skip events.bin and topology.bin for group analysis")
         modes.add_argument("--record-amplitudes", action="store_true",
                        help="Save float64 amplitude changes during threshold-active intervals")

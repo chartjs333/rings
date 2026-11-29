@@ -55,6 +55,12 @@ def write_topology(path, row, pre, flags):
             np.column_stack((indices[selected], common[selected])).astype("<u4", copy=False).tofile(stream)
 
 
+def source_counts(xp, state, out_degree):
+    """Count silent sources and their CSR edges in the state read by this step."""
+    silent = ~xp.any(state != 0, axis=1)
+    return xp.count_nonzero(silent), xp.sum(silent * out_degree)
+
+
 def simulate(args):
     import cupy as cp
     ids, row, pre, weights = graph(args.graph)
@@ -98,6 +104,11 @@ def simulate(args):
     with ExitStack() as stack:
         def writer(path):
             return csv.writer(stack.enter_context(open(path, "w", newline="", encoding="utf-8")))
+        if args.profile_silence:
+            out_degree = cp.asarray(np.bincount(pre, minlength=n))
+            profile = writer(args.output.parent / "source_silence.csv")
+            profile.writerow(("step_ms", "silent_nodes", "total_nodes", "skippable_edges", "total_edges"))
+            skipped_total = 0
         if not args.group_only:
             journal = stack.enter_context(open(args.output.parent / "events.bin", "wb", buffering=1 << 20))
             journal.write(events.HEADER.pack(events.MAGIC, n, 28, samples, args.threshold))
@@ -122,8 +133,12 @@ def simulate(args):
             inputs = cp.asarray(chunk)
             sums = cp.empty((len(chunk), 28), dtype="d")
             over = cp.empty_like(sums, dtype=bool)
+            if args.profile_silence:
+                counts = cp.empty((len(chunk), 2), dtype="int64")
             for t in range(len(chunk)):
                 step = begin + t + 1
+                if args.profile_silence:
+                    counts[t, 0], counts[t, 1] = source_counts(cp, old, out_degree)
                 incoming = cp.ascontiguousarray(matrix @ old) if use_sparse else old
                 kernel(((n+7)//8,), (256,), (np.int32(n), *gpu_graph, incoming, new, phase,
                        gate, inputs[t], np.int32(matches[0]), np.float64(args.threshold),
@@ -152,6 +167,11 @@ def simulate(args):
                     for c in range(28):
                         for j, i in enumerate(traced):
                             trace.writerow((c, step, ids[i], values[j,c], phases[j,c], gates[j,c]))
+            if args.profile_silence:
+                host_counts = counts.get()
+                skipped_total += int(host_counts[:, 1].sum())
+                profile.writerows((begin + offset + 1, nodes, n, edges, len(pre))
+                                  for offset, (nodes, edges) in enumerate(host_counts))
             totals = sums.get()
             if not np.isfinite(totals).all():
                 raise ArithmeticError("Nonfinite aggregate activity")
@@ -182,6 +202,9 @@ def simulate(args):
             out.writerows((c, *values) for values in zip(ids[ix], *columns))
         if not args.group_only:
             write_topology(args.output.parent / "topology.bin", row, pre, flags)
+    if args.profile_silence and len(pre):
+        fraction = skipped_total / (samples * len(pre))
+        print(f"skippable edges (mean over {samples} steps): {fraction:.2%}", flush=True)
     print(f"EEG2: {samples} steps, 28 channels together, {elapsed:.3f} simulation seconds")
 
 
@@ -189,6 +212,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     for key in ("graph", "drive", "output", "responders-csv", "trace", "trace-ids"):
         p.add_argument("--"+key, type=Path, required=key in ("graph","drive","output"))
+    p.add_argument("--profile-silence", action="store_true")
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--group-only", action="store_true")
     modes.add_argument("--record-amplitudes", action="store_true")
