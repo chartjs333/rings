@@ -216,6 +216,8 @@ def run(args, matrix_engine=None):
                 cmd = [*java,"--graph",str(graph),"--drive",str(drive),"--stimulus",args.stimulus,
                        "--threads",str(args.threads),"--threshold",str(args.threshold),
                        "--min-duration-ms",str(args.min_duration_ms),"--output",str(stage/"run")]
+                if matrix_engine and getattr(args, "record_amplitudes", False):
+                    cmd.append("--record-amplitudes")
                 if args.responders_csv:
                     cmd.extend(["--responders-csv",str(stage/"responders.csv")])
                 if args.trace_ids:
@@ -262,6 +264,9 @@ def main(matrix_engine=None):
     p.add_argument("--window-start-ms",type=int,default=0); p.add_argument("--window-ms",type=int)
     p.add_argument("--epoch",type=int,help="Zero-based index for epoched EEGLAB files")
     p.add_argument("--stimulus",default="720575940624963786")
+    if matrix_engine:
+        p.add_argument("--record-amplitudes", action="store_true",
+                       help="Save float64 amplitude changes during threshold-active intervals")
     p.add_argument("--cuda-library", type=Path, help="Use the RINGS CUDA JNI library for EEG updates")
     p.add_argument("--threads",type=int,default=4)
     p.add_argument("--threshold",type=float,default=.001); p.add_argument("--min-duration-ms",type=int,default=5)

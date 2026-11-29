@@ -88,6 +88,10 @@ def simulate(args):
             return csv.writer(stack.enter_context(open(path, "w", newline="", encoding="utf-8")))
         journal = stack.enter_context(open(args.output.parent / "events.bin", "wb", buffering=1 << 20))
         journal.write(events.HEADER.pack(events.MAGIC, n, 28, samples, args.threshold))
+        amplitudes = None
+        if args.record_amplitudes:
+            amplitudes = stack.enter_context(open(args.output.parent / "amplitudes.bin", "wb", buffering=1 << 20))
+            amplitudes.write(events.HEADER.pack(events.AMP_MAGIC, n, 28, samples, args.threshold))
         packed_size = (n * 28 + 7) // 8
         previous_bits = cp.zeros(packed_size, dtype="uint8")
         batch_size = 16
@@ -114,6 +118,12 @@ def simulate(args):
                 cp.sum(old, axis=0, out=sums[t])
                 active = old > args.threshold
                 cp.any(active, axis=0, out=over[t])
+                if amplitudes is not None:
+                    # After swapping, new still contains the previous step.
+                    changed = ((old != new) & (active | (new > args.threshold))).ravel()
+                    indices = cp.flatnonzero(changed)
+                    if indices.size:
+                        events.write_amplitudes(amplitudes, step, indices.get(), old.ravel()[indices].get())
                 bits = cp.packbits(active.ravel())
                 slot = t % batch_size
                 deltas[slot] = previous_bits ^ bits
@@ -162,6 +172,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     for key in ("graph", "drive", "output", "responders-csv", "trace", "trace-ids"):
         p.add_argument("--"+key, type=Path, required=key in ("graph","drive","output"))
+    p.add_argument("--record-amplitudes", action="store_true")
     p.add_argument("--threads", type=int)
     p.add_argument("--stimulus", required=True)
     p.add_argument("--threshold", type=float, required=True)

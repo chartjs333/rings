@@ -42,3 +42,35 @@ def transitions(path, channel):
                     node = (base + bit) // channels
                     state[node] = not state[node]
                     yield step, node, bool(state[node])
+
+
+AMP_MAGIC = b"EEG2AM01"
+AMP_BLOCK = struct.Struct("<IQ")
+AMP_ENTRY = np.dtype([("slot", "<u8"), ("value", "<f8")])
+
+
+def write_amplitudes(stream, step, indices, values):
+    entries = np.empty(len(indices), dtype=AMP_ENTRY)
+    entries["slot"] = indices
+    entries["value"] = values
+    stream.write(AMP_BLOCK.pack(step, entries.size))
+    stream.write(entries.tobytes())
+
+
+def amplitude_changes(path, channel):
+    """Yield (step, node index, float64 value), including the first value after exit."""
+    with path.open("rb") as stream:
+        magic, nodes, channels, samples, _ = HEADER.unpack(stream.read(HEADER.size))
+        if magic != AMP_MAGIC or channels != 28 or not 0 <= channel < channels:
+            raise ValueError("Invalid amplitude header or channel")
+        previous = 0
+        while block := stream.read(AMP_BLOCK.size):
+            step, count = AMP_BLOCK.unpack(block)
+            if not previous < step <= samples or not 0 < count <= nodes * channels:
+                raise ValueError("Invalid amplitude block")
+            entries = np.fromfile(stream, dtype=AMP_ENTRY, count=count)
+            if entries.size != count:
+                raise ValueError("Truncated amplitude block")
+            previous = step
+            for entry in entries[entries["slot"] % channels == channel]:
+                yield step, int(entry["slot"]) // channels, float(entry["value"])
