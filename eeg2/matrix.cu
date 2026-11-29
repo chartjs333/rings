@@ -3,7 +3,11 @@ extern "C" __global__ void matrix_step(int nodes, const long long* row, const in
         const double* weight, const double* old, double* next, double* phase,
         unsigned char* gate, const double* input, int stimulus, double threshold,
         int minimum, long long step, double* peak, long long* peak_step,
-        long long* first, long long* above, int* run, int* longest) {
+        long long* first, long long* above, int* run, int* longest
+#ifdef USE_EVENT_QUEUE
+        , const unsigned int* dirty, double* cached
+#endif
+        ) {
     int lane = threadIdx.x % 32;
     int node = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     if (node >= nodes || lane >= 28) return;
@@ -12,8 +16,18 @@ extern "C" __global__ void matrix_step(int nodes, const long long* row, const in
     double sum = old[i];
 #else
     double sum = 0;
-    for (long long k = row[node]; k < row[node+1]; ++k)
-        sum += weight[k] * old[(long long)pre[k] * 28 + lane];
+#ifdef USE_EVENT_QUEUE
+    if (!(dirty[node] & (1u << lane))) {
+        sum = cached[i];
+    } else
+#endif
+    {
+        for (long long k = row[node]; k < row[node+1]; ++k)
+            sum += weight[k] * old[(long long)pre[k] * 28 + lane];
+#ifdef USE_EVENT_QUEUE
+        cached[i] = sum;
+#endif
+    }
 #endif
     double u = (node == stimulus ? input[lane] : 0.) + 0.4 * sum;
     const double pi = 3.141592653589793238462643383279502884;
@@ -36,3 +50,32 @@ extern "C" __global__ void matrix_step(int nodes, const long long* row, const in
         if (run[i] >= minimum && first[i] == 0) first[i] = step;
     } else run[i] = 0;
 }
+
+#ifdef USE_EVENT_QUEUE
+// The source queue has exactly nodes slots. At most one item is published per warp/node.
+extern "C" __global__ void publish_changes(int nodes, const double* current, const double* previous,
+        int* count, int2* items) {
+    int lane = threadIdx.x % 32;
+    int node = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (node >= nodes) return;
+    long long i = (long long)node * 28 + lane;
+    bool changed = lane < 28 && current[i] != previous[i];
+    unsigned int mask = __ballot_sync(0xffffffffu, changed);
+    if (lane == 0 && mask) {
+        int pos = atomicAdd(count, 1);
+        items[pos] = make_int2(node, (int)mask);
+    }
+}
+
+extern "C" __global__ void deliver_changes(const int* count, const int2* items,
+        const long long* offsets, const int* targets, unsigned int* dirty) {
+    int lane = threadIdx.x % 32;
+    int warp = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    int stride = gridDim.x * (blockDim.x / 32);
+    for (long long q = warp; q < *count; q += stride) {
+        int2 item = items[q];
+        for (long long k = offsets[item.x] + lane; k < offsets[item.x + 1]; k += 32)
+            atomicOr(&dirty[targets[k]], (unsigned int)item.y);
+    }
+}
+#endif

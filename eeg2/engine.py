@@ -61,6 +61,34 @@ def source_counts(xp, state, out_degree):
     return xp.count_nonzero(silent), xp.sum(silent * out_degree)
 
 
+class ChangeQueue:
+    """Publish one source index and a mask of changed EEG channels per source."""
+    def __init__(self, cp, source, options, row, pre, shape):
+        from scipy.sparse import csr_matrix
+        n, channels = shape
+        assert channels == 28
+        # Transpose only the connectivity pattern. Synaptic weights stay in original CSR order.
+        pattern = csr_matrix((np.ones(len(pre), dtype=np.uint8), pre, row), shape=(n, n))
+        outgoing = pattern.tocsc()
+        self.offsets = cp.asarray(outgoing.indptr, dtype=cp.int64)
+        self.targets = cp.asarray(outgoing.indices, dtype=cp.int32)
+        self.n = np.int32(n)
+        self.items = cp.empty((n, 2), dtype=cp.int32)
+        self.count = cp.empty(1, dtype=cp.int32)
+        self.dirty = cp.zeros(n, dtype=cp.uint32)
+        self.cached = cp.zeros(shape, dtype=cp.float64)
+        self.publish = cp.RawKernel(source, "publish_changes", options=options)
+        self.deliver = cp.RawKernel(source, "deliver_changes", options=options)
+        self.blocks = (n + 7) // 8
+
+    def notify(self, current, previous):
+        self.count.fill(0)
+        self.dirty.fill(0)
+        self.publish((self.blocks,), (256,), (self.n, current, previous, self.count, self.items))
+        self.deliver((min(self.blocks, 256),), (256,),
+                     (self.count, self.items, self.offsets, self.targets, self.dirty))
+
+
 def simulate(args):
     import cupy as cp
     ids, row, pre, weights = graph(args.graph)
@@ -76,12 +104,14 @@ def simulate(args):
         raise ValueError("Invalid EEG drive")
     drive = np.memmap(args.drive, "<f8", "r", offset=16, shape=(samples, 28))
     backend = os.environ.get("RINGS_EEG2_BACKEND", "ordered")
-    if backend not in ("ordered", "cusparse"):
+    if backend not in ("ordered", "cusparse", "queue"):
         raise ValueError("Unknown RINGS_EEG2_BACKEND")
     use_sparse = backend == "cusparse"
     options = ("--fmad=false",) + (("-DUSE_PROJECTED_INPUT",) if use_sparse else ())
-    kernel = cp.RawKernel(Path(__file__).with_name("matrix.cu").read_text(),
-                          "matrix_step", options=options)
+    if backend == "queue":
+        options += ("-DUSE_EVENT_QUEUE",)
+    source = Path(__file__).with_name("matrix.cu").read_text()
+    kernel = cp.RawKernel(source, "matrix_step", options=options)
     gpu_graph = tuple(cp.asarray(x) for x in (row, pre, weights))
     if use_sparse:
         from cupyx.scipy.sparse import csr_matrix
@@ -91,6 +121,8 @@ def simulate(args):
     print(f"EEG2 backend: {backend}", flush=True)
     shape = (n, 28)
     old, new, phase, peak = (cp.zeros(shape, "d") for _ in range(4))
+    queue = ChangeQueue(cp, source, options, row, pre, shape) if backend == "queue" else None
+    queue_args = () if queue is None else (queue.dirty, queue.cached)
     peak_step, first, above = (cp.zeros(shape, "int64") for _ in range(3))
     run, longest = (cp.zeros(shape, "int32") for _ in range(2))
     gate = cp.empty(shape, "uint8")
@@ -139,11 +171,14 @@ def simulate(args):
                 step = begin + t + 1
                 if args.profile_silence:
                     counts[t, 0], counts[t, 1] = source_counts(cp, old, out_degree)
+                if queue is not None and step > 1:
+                    # After the swap old is the latest output and new is its predecessor.
+                    queue.notify(old, new)
                 incoming = cp.ascontiguousarray(matrix @ old) if use_sparse else old
                 kernel(((n+7)//8,), (256,), (np.int32(n), *gpu_graph, incoming, new, phase,
                        gate, inputs[t], np.int32(matches[0]), np.float64(args.threshold),
                        np.int32(args.min_duration_ms), np.int64(step), peak, peak_step,
-                       first, above, run, longest))
+                       first, above, run, longest, *queue_args))
                 old, new = new, old
                 cp.sum(old, axis=0, out=sums[t])
                 active = old > args.threshold
