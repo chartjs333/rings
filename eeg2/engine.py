@@ -2,6 +2,7 @@
 import argparse
 from contextlib import ExitStack
 import csv
+import json
 import os
 from pathlib import Path
 import struct
@@ -61,32 +62,92 @@ def source_counts(xp, state, out_degree):
     return xp.count_nonzero(silent), xp.sum(silent * out_degree)
 
 
+class StageTimes:
+    """Record stream events in a bounded pool, collecting after each chunk is finished."""
+    def __init__(self, cp):
+        self.cp = cp
+        self.pool = []
+        self.records = []
+        self.seconds = {}
+
+    def launch(self, label, fn, *args):
+        index = len(self.records)
+        if index == len(self.pool):
+            self.pool.append((self.cp.cuda.Event(), self.cp.cuda.Event()))
+        start, end = self.pool[index]
+        start.record()
+        fn(*args)
+        end.record()
+        self.records.append(label)
+
+    def collect(self):
+        for label, (start, end) in zip(self.records, self.pool):
+            elapsed = self.cp.cuda.get_elapsed_time(start, end) / 1000
+            self.seconds[label] = self.seconds.get(label, 0.0) + elapsed
+        self.records.clear()
+
+
+# Refresh after 256 simulated steps to limit accumulation drift in the input cache.
+DELTA_REBASE_STEPS = 256
+
+
 class ChangeQueue:
     """Publish one source index and a mask of changed EEG channels per source."""
-    def __init__(self, cp, source, options, row, pre, shape):
+    def __init__(self, cp, source, options, row, pre, weights, shape, delta, timer):
         from scipy.sparse import csr_matrix
         n, channels = shape
         assert channels == 28
-        # Transpose only the connectivity pattern. Synaptic weights stay in original CSR order.
-        pattern = csr_matrix((np.ones(len(pre), dtype=np.uint8), pre, row), shape=(n, n))
-        outgoing = pattern.tocsc()
+        self.delta = delta
+        self.timer = timer
+        # A single weighted transpose keeps every outgoing weight aligned with its target.
+        values = weights if delta else np.ones(len(pre), dtype=np.uint8)
+        outgoing = csr_matrix((values, pre, row), shape=(n, n)).tocsc()
         self.offsets = cp.asarray(outgoing.indptr, dtype=cp.int64)
         self.targets = cp.asarray(outgoing.indices, dtype=cp.int32)
+        self.weights = cp.asarray(outgoing.data) if delta else None
         self.n = np.int32(n)
         self.items = cp.empty((n, 2), dtype=cp.int32)
         self.count = cp.empty(1, dtype=cp.int32)
         self.dirty = cp.zeros(n, dtype=cp.uint32)
         self.cached = cp.zeros(shape, dtype=cp.float64)
         self.publish = cp.RawKernel(source, "publish_changes", options=options)
-        self.deliver = cp.RawKernel(source, "deliver_changes", options=options)
+        name = "scatter_deltas" if delta else "deliver_changes"
+        self.deliver = cp.RawKernel(source, name, options=options)
+        self.refresh = cp.RawKernel(source, "refresh_projection", options=options)
         self.blocks = (n + 7) // 8
+        if timer is not None:
+            for kernel in (self.publish, self.deliver, self.refresh):
+                kernel.compile()
+
+    def publish_sources(self, current, previous):
+        self.count.fill(0)
+        if not self.delta:
+            self.dirty.fill(0)
+        self.publish((self.blocks,), (256,), (self.n, current, previous, self.count, self.items))
 
     def notify(self, current, previous):
-        self.count.fill(0)
-        self.dirty.fill(0)
-        self.publish((self.blocks,), (256,), (self.n, current, previous, self.count, self.items))
-        self.deliver((min(self.blocks, 256),), (256,),
-                     (self.count, self.items, self.offsets, self.targets, self.dirty))
+        args = (self.count, self.items, self.offsets, self.targets)
+        if self.delta:
+            args += (self.weights, current, previous, self.cached)
+            grid = (min(int(self.n), 2048),)
+        else:
+            args += (self.dirty,)
+            grid = (min(self.blocks, 256),)
+        if self.timer is None:
+            self.publish_sources(current, previous)
+            self.deliver(grid, (256,), args)
+        else:
+            self.timer.launch("publish", self.publish_sources, current, previous)
+            self.timer.launch("scatter_delta" if self.delta else "deliver_notifications",
+                              self.deliver, grid, (256,), args)
+
+    def refresh_inputs(self, graph, current, all_rows):
+        args = (self.n, *graph, current, self.cached, self.dirty, np.int32(all_rows))
+        if self.timer is None:
+            self.refresh((self.blocks,), (256,), args)
+        else:
+            self.timer.launch("rebase" if all_rows else "refresh_dirty_inputs",
+                              self.refresh, (self.blocks,), (256,), args)
 
 
 def simulate(args):
@@ -104,12 +165,20 @@ def simulate(args):
         raise ValueError("Invalid EEG drive")
     drive = np.memmap(args.drive, "<f8", "r", offset=16, shape=(samples, 28))
     backend = os.environ.get("RINGS_EEG2_BACKEND", "ordered")
-    if backend not in ("ordered", "cusparse", "queue"):
+    if backend not in ("ordered", "cusparse", "queue", "delta"):
         raise ValueError("Unknown RINGS_EEG2_BACKEND")
+    if args.profile_queue and backend not in ("queue", "delta"):
+        raise ValueError("--profile-queue requires queue or delta backend")
+    if backend == "delta" and int(cp.cuda.Device().compute_capability) < 60:
+        raise ValueError("Delta mode requires FP64 atomicAdd (CUDA compute capability 6.0 or later)")
+    timer = StageTimes(cp) if args.profile_queue else None
     use_sparse = backend == "cusparse"
-    options = ("--fmad=false",) + (("-DUSE_PROJECTED_INPUT",) if use_sparse else ())
+    projected = use_sparse or backend == "delta" or args.profile_queue
+    options = ("--fmad=false",) + (("-DUSE_PROJECTED_INPUT",) if projected else ())
     if backend == "queue":
         options += ("-DUSE_EVENT_QUEUE",)
+    if backend == "delta":
+        options += ("-DUSE_DELTA_QUEUE",)
     source = Path(__file__).with_name("matrix.cu").read_text()
     kernel = cp.RawKernel(source, "matrix_step", options=options)
     gpu_graph = tuple(cp.asarray(x) for x in (row, pre, weights))
@@ -121,8 +190,12 @@ def simulate(args):
     print(f"EEG2 backend: {backend}", flush=True)
     shape = (n, 28)
     old, new, phase, peak = (cp.zeros(shape, "d") for _ in range(4))
-    queue = ChangeQueue(cp, source, options, row, pre, shape) if backend == "queue" else None
-    queue_args = () if queue is None else (queue.dirty, queue.cached)
+    queue = None
+    if backend in ("queue", "delta"):
+        queue = ChangeQueue(cp, source, options, row, pre, weights, shape, backend == "delta", timer)
+    queue_args = (queue.dirty, queue.cached) if backend == "queue" else ()
+    if timer is not None:
+        kernel.compile()
     peak_step, first, above = (cp.zeros(shape, "int64") for _ in range(3))
     run, longest = (cp.zeros(shape, "int32") for _ in range(2))
     gate = cp.empty(shape, "uint8")
@@ -173,12 +246,26 @@ def simulate(args):
                     counts[t, 0], counts[t, 1] = source_counts(cp, old, out_degree)
                 if queue is not None and step > 1:
                     # After the swap old is the latest output and new is its predecessor.
-                    queue.notify(old, new)
-                incoming = cp.ascontiguousarray(matrix @ old) if use_sparse else old
-                kernel(((n+7)//8,), (256,), (np.int32(n), *gpu_graph, incoming, new, phase,
+                    if backend == "delta" and (step - 1) % DELTA_REBASE_STEPS == 0:
+                        # Rebuild from the latest output instead of applying its delta twice.
+                        queue.refresh_inputs(gpu_graph, old, all_rows=True)
+                    else:
+                        queue.notify(old, new)
+                        if backend == "queue" and timer is not None:
+                            queue.refresh_inputs(gpu_graph, old, all_rows=False)
+                incoming = old
+                if use_sparse:
+                    incoming = cp.ascontiguousarray(matrix @ old)
+                elif projected:
+                    incoming = queue.cached
+                state_args = (np.int32(n), *gpu_graph, incoming, new, phase,
                        gate, inputs[t], np.int32(matches[0]), np.float64(args.threshold),
                        np.int32(args.min_duration_ms), np.int64(step), peak, peak_step,
-                       first, above, run, longest, *queue_args))
+                       first, above, run, longest, *queue_args)
+                if timer is None:
+                    kernel(((n+7)//8,), (256,), state_args)
+                else:
+                    timer.launch("neuron_update", kernel, ((n+7)//8,), (256,), state_args)
                 old, new = new, old
                 cp.sum(old, axis=0, out=sums[t])
                 active = old > args.threshold
@@ -208,6 +295,8 @@ def simulate(args):
                 profile.writerows((begin + offset + 1, nodes, n, edges, len(pre))
                                   for offset, (nodes, edges) in enumerate(host_counts))
             totals = sums.get()
+            if timer is not None:
+                timer.collect()
             if not np.isfinite(totals).all():
                 raise ArithmeticError("Nonfinite aggregate activity")
             activity.write(totals.astype("<f8", copy=False).tobytes())
@@ -237,6 +326,10 @@ def simulate(args):
             out.writerows((c, *values) for values in zip(ids[ix], *columns))
         if not args.group_only:
             write_topology(args.output.parent / "topology.bin", row, pre, flags)
+    if timer is not None:
+        timings = dict(backend=backend, samples=samples, cuda_seconds=timer.seconds)
+        (args.output.parent / "queue_timing.json").write_text(json.dumps(timings, indent=2), encoding="utf-8")
+        print("GPU stage seconds:", json.dumps(timer.seconds, sort_keys=True))
     if args.profile_silence and len(pre):
         fraction = skipped_total / (samples * len(pre))
         print(f"skippable edges (mean over {samples} steps): {fraction:.2%}", flush=True)
@@ -247,6 +340,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     for key in ("graph", "drive", "output", "responders-csv", "trace", "trace-ids"):
         p.add_argument("--"+key, type=Path, required=key in ("graph","drive","output"))
+    p.add_argument("--profile-queue", action="store_true")
     p.add_argument("--profile-silence", action="store_true")
     modes = p.add_mutually_exclusive_group()
     modes.add_argument("--group-only", action="store_true")

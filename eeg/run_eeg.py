@@ -154,6 +154,8 @@ def run(args, matrix_engine=None):
         raise ValueError("Invalid carrier or detuning range")
     if args.event_occurrence < 1 or (args.window_ms is not None and args.window_ms < args.min_duration_ms):
         raise ValueError("Invalid event occurrence or window shorter than the response criterion")
+    if matrix_engine and getattr(args, "profile_queue", False) and os.environ.get("RINGS_EEG2_BACKEND") not in ("queue", "delta"):
+        raise ValueError("--profile-queue requires queue or delta backend")
     rows = recordings(args)
     for r in rows:
         if not r["path"].is_file():
@@ -217,6 +219,8 @@ def run(args, matrix_engine=None):
                 cmd = [*java,"--graph",str(graph),"--drive",str(drive),"--stimulus",args.stimulus,
                        "--threads",str(args.threads),"--threshold",str(args.threshold),
                        "--min-duration-ms",str(args.min_duration_ms),"--output",str(stage/"run")]
+                if matrix_engine and getattr(args, "profile_queue", False):
+                    cmd.append("--profile-queue")
                 if matrix_engine and args.profile_silence:
                     cmd.append("--profile-silence")
                 if matrix_engine and args.group_only:
@@ -271,6 +275,7 @@ def main(matrix_engine=None):
     p.add_argument("--stimulus",default="720575940624963786")
     if matrix_engine:
         modes = p.add_mutually_exclusive_group()
+        p.add_argument("--profile-queue", action="store_true", help="Measure queue GPU stages with CUDA events")
         p.add_argument("--profile-silence", action="store_true", help="Count exactly silent source nodes and outgoing edges per step")
         modes.add_argument("--group-only", action="store_true", help="Skip events.bin and topology.bin for group analysis")
         modes.add_argument("--record-amplitudes", action="store_true",
