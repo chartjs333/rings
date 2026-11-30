@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 import numpy as np
@@ -74,21 +75,25 @@ def compile_java(classes, backend):
         raise ValueError("Install JDK 21 or newer and add java to PATH")
     javac = shutil.which("javac")
     compiler = [javac] if javac else [java, "-m", "jdk.compiler/com.sun.tools.javac.Main"]
-    sources = [ROOT / "java" / (name + ".java") for name in
-               ("RingsBenchmark", "ChaconneScore", "ChaconneAudio", "ChaconneSimulation", "Chaconne")]
-    sources.append(HERE / "MidiBridge.java")
     options = ["-encoding", "UTF-8", "-d", str(classes)]
     if backend == "java":
-        sources.extend([ROOT / "eeg2_java" / "RingsCpu.java", HERE / "MidiCpu.java"])
+        sources = [ROOT / "java" / "ChaconneScore.java", ROOT / "java" / "ChaconneAudio.java",
+                   HERE / "MidiCpu.java"]
         vector = ["--add-modules", "jdk.incubator.vector"]
         attempt = subprocess.run([*compiler, *vector, *options, *sources,
-                                  ROOT / "eeg2_java" / "RingsVectorKernels.java"],
+                                  HERE / "MidiVectorKernels.java"],
                                  capture_output=True, text=True, errors="replace")
         if attempt.returncode == 0:
             return [java, *vector, "-cp", str(classes)]
         print("Vector API compilation unavailable. Trying the scalar CPU kernel.", file=sys.stderr)
         if attempt.stderr:
             print(attempt.stderr.rstrip(), file=sys.stderr)
+        release = ["--release", "21"] if javac else ["-source", "21", "-target", "21"]
+        subprocess.run([*compiler, *release, *options, *sources], check=True)
+        return [java, "-cp", str(classes)]
+    sources = [ROOT / "java" / (name + ".java") for name in
+               ("RingsBenchmark", "ChaconneScore", "ChaconneAudio", "ChaconneSimulation", "Chaconne")]
+    sources.append(HERE / "MidiBridge.java")
     # A modular JDK can provide javac through java -m without a javac executable.
     release = ["--release", "21"] if javac else ["-source", "21", "-target", "21"]
     subprocess.run([*compiler, *release, *options, *sources], check=True)
@@ -120,6 +125,17 @@ def gpu_batches(args, cp, duration, notes, batches, stage, tracks, seen_path):
             "simulation_seconds": sum(batch["simulation_seconds"] for batch in measured)}
 
 
+def _hash_file(path, result_box):
+    try:
+        with path.open("rb") as f:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: f.read(1048576), b""):
+                digest.update(chunk)
+        result_box[0] = digest.hexdigest()
+    except BaseException as exc:
+        result_box[1] = exc
+
+
 def render(args):
     start = time.perf_counter()
     backend = getattr(args, "backend", "gpu")
@@ -141,57 +157,74 @@ def render(args):
         stage.mkdir()
         tracks = tmp / "tracks"
         tracks.mkdir()
+        # Hash graph.bin concurrently while javac compiles Java sources.
+        sha_box = [None, None]
+        sha_thread = threading.Thread(target=_hash_file, args=(args.graph, sha_box), daemon=True)
+        sha_thread.start()
         compile_start = time.perf_counter()
         java = compile_java(tmp, backend)
         compile_seconds = time.perf_counter() - compile_start
-        # Only MidiCpu needs the Vector module and the larger heap.
-        bridge = [java[0], "-cp", str(tmp), "MidiBridge"]
-        score = tmp / "score.txt"
-        subprocess.run([*bridge, "score", args.midi, score], check=True)
-        with score.open() as f:
-            duration = int(f.readline()) + args.tail_ms
-            if args.duration_ms is not None:
-                duration = min(args.duration_ms, duration)
-            if not 0 < duration < 2**31 or (duration+1)*44100//1000*2 > 0xfffffff0-44:
-                raise ValueError("Duration outside PCM WAV limits")
-            notes = {}
-            for line in f:
-                pitch, begin, end = map(int, line.split())
-                if begin < min(end, duration):
-                    notes.setdefault(pitch, []).append((begin, min(end, duration)))
-        with args.graph.open("rb") as f:
-            digest = hashlib.sha256()
-            for chunk in iter(lambda: f.read(1048576), b""):
-                digest.update(chunk)
-        # An all-rest excerpt still has a silent WAV and a viewable time axis.
-        pitches = sorted(notes) or [0]
-        batches = [pitches[off:off+28] for off in range(0, len(pitches), 28)]
-        for i, batch in enumerate(batches, 1):
-            folder = stage / f"voices-{i:02d}"
-            folder.mkdir()
-            names = [f"MIDI {p}" for p in batch] + ["—"] * (28-len(batch))
-            meta = dict(samples=duration, channel_names=names, graph_sha256=digest.hexdigest(),
-                        pitches=batch, midi=args.midi.name, threshold=args.threshold)
-            (folder / "run.json").write_text(json.dumps(meta), encoding="utf-8")
+        sha_thread.join()
+        if sha_box[1] is not None:
+            raise sha_box[1]
+        graph_sha256 = sha_box[0]
 
-        seen = tmp / "seen"
         if backend == "java":
+            duration_arg = str(args.duration_ms) if args.duration_ms is not None else "0"
             cpu_command = [java[0], "-Xmx4g", "-XX:-UseFMA", *java[1:], "MidiCpu"]
-            subprocess.run([*cpu_command, args.graph, score, str(duration), str(args.stimulus),
-                            str(args.threshold), str(threads), tracks, stage, seen], check=True)
+            subprocess.run([*cpu_command, args.graph, args.coordinates, args.midi, duration_arg,
+                            str(args.tail_ms), str(args.stimulus), str(args.threshold),
+                            str(args.spread_cents), str(threads), graph_sha256, tracks, stage], check=True)
             cpu_timing = stage / "cpu-timing.json"
             timing = json.loads(cpu_timing.read_text(encoding="utf-8"))
             cpu_timing.unlink()
+            duration = timing["duration_ms"]
+            batches = [b["pitches"] for b in timing["batches"]]
+            for i, batch in enumerate(batches, 1):
+                folder = stage / f"voices-{i:02d}"
+                folder.mkdir(exist_ok=True)
+                names = [f"MIDI {p}" for p in batch] + ["—"] * (28 - len(batch))
+                meta = dict(samples=duration, channel_names=names, graph_sha256=graph_sha256,
+                            pitches=batch, midi=args.midi.name, threshold=args.threshold)
+                (folder / "run.json").write_text(json.dumps(meta), encoding="utf-8")
+            timing.update(compile_seconds=compile_seconds, render_seconds=time.perf_counter() - start)
+            (stage / "timing.json").write_text(json.dumps(timing, indent=2) + "\n", encoding="utf-8")
+            stage.rename(args.out)
         else:
-            timing = gpu_batches(args, cp, duration, notes, batches, stage, tracks, seen)
+            bridge = [java[0], "-cp", str(tmp), "MidiBridge"]
+            score = tmp / "score.txt"
+            subprocess.run([*bridge, "score", args.midi, score], check=True)
+            with score.open() as f:
+                duration = int(f.readline()) + args.tail_ms
+                if args.duration_ms is not None:
+                    duration = min(args.duration_ms, duration)
+                if not 0 < duration < 2**31 or (duration+1)*44100//1000*2 > 0xfffffff0-44:
+                    raise ValueError("Duration outside PCM WAV limits")
+                notes = {}
+                for line in f:
+                    pitch, begin, end = map(int, line.split())
+                    if begin < min(end, duration):
+                        notes.setdefault(pitch, []).append((begin, min(end, duration)))
+            # An all-rest excerpt still has a silent WAV and a viewable time axis.
+            pitches = sorted(notes) or [0]
+            batches = [pitches[off:off+28] for off in range(0, len(pitches), 28)]
+            for i, batch in enumerate(batches, 1):
+                folder = stage / f"voices-{i:02d}"
+                folder.mkdir()
+                names = [f"MIDI {p}" for p in batch] + ["—"] * (28-len(batch))
+                meta = dict(samples=duration, channel_names=names, graph_sha256=graph_sha256,
+                            pitches=batch, midi=args.midi.name, threshold=args.threshold)
+                (folder / "run.json").write_text(json.dumps(meta), encoding="utf-8")
 
-        audio_start = time.perf_counter()
-        subprocess.run([*bridge, "audio", args.graph, args.coordinates, str(timing["stimulus_index"]),
-                        seen, tracks, stage / "music.wav", str(duration), str(args.spread_cents)], check=True)
-        timing.update(duration_ms=duration, compile_seconds=compile_seconds,
-                      audio_seconds=time.perf_counter() - audio_start, render_seconds=time.perf_counter() - start)
-        (stage / "timing.json").write_text(json.dumps(timing, indent=2) + "\n", encoding="utf-8")
-        stage.rename(args.out)
+            seen = tmp / "seen"
+            timing = gpu_batches(args, cp, duration, notes, batches, stage, tracks, seen)
+            audio_start = time.perf_counter()
+            subprocess.run([*bridge, "audio", args.graph, args.coordinates, str(timing["stimulus_index"]),
+                            seen, tracks, stage / "music.wav", str(duration), str(args.spread_cents)], check=True)
+            timing.update(duration_ms=duration, compile_seconds=compile_seconds,
+                          audio_seconds=time.perf_counter() - audio_start, render_seconds=time.perf_counter() - start)
+            (stage / "timing.json").write_text(json.dumps(timing, indent=2) + "\n", encoding="utf-8")
+            stage.rename(args.out)
     print(f"Simulation: {timing['simulation_seconds']:.3f} s | "
           f"Render: {timing['render_seconds']:.3f} s | Music: {duration/1000:g} s | "
           f"Voice batches: {len(batches)}")
