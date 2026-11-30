@@ -85,10 +85,10 @@ def _collect_rows(plan, manifest, groups, data_dir):
         for r in rows:
             r["path"] = available.get(r["participant_id"].casefold())
 
-    # If labels already mean A/B, respect them even when the original people are absent.
-    # Named cohorts require a unique mapping confirmed by the two original recordings.
-    labels = {r["label"].casefold() for r in rows}
-    mapping = {label:label.upper() for label in labels if label in ("a","b")}
+    # The pilot's A and B refer to the two recordings chosen at launch.
+    # Cohort labels in the table can happen to use the same letters in reverse.
+    labels = {r["label"].casefold(): r["label"] for r in rows}
+    anchors = {}
     original_people = set()
     for r in rows:
         identities = {r["participant_id"].casefold(), _filename_id(r["path"]) if r["path"] else ""}
@@ -96,14 +96,28 @@ def _collect_rows(plan, manifest, groups, data_dir):
         if len(found) > 1:
             raise ValueError(f"Conflicting original identity for {r['participant_id']}")
         if found:
-            group = found.pop()
+            role = found.pop()
             label = r["label"].casefold()
-            if mapping.setdefault(label, group) != group:
-                raise ValueError(f"The group for {r['participant_id']} contradicts the original night assignment")
+            print(f"Pilot {role}: {r['participant_id']} -> CSV cohort {r['label']!r}", flush=True)
+            if anchors.setdefault(role, label) != label:
+                raise ValueError(f"Conflicting CSV cohorts for aliases of pilot {role}; verify the participant table")
             original_people.add(r["participant_id"].casefold())
-    if set(mapping) != labels or set(mapping.values()) != {"A","B"} or len(mapping) != 2:
+    if set(anchors) == {"A", "B"}:
+        if anchors["A"] == anchors["B"]:
+            raise ValueError(f"Both pilot participants belong to the same CSV cohort {labels[anchors['A']]!r}. "
+                             "Verify the two rows against the cohort assignments. If correct, the pilot "
+                             "cannot define a between-cohort contrast.")
+        mapping = {label: role for role, label in anchors.items()}
+    elif set(labels) == {"a", "b"}:
+        mapping = {"a": "A", "b": "B"}
+        if any(mapping[label] != role for role, label in anchors.items()):
+            raise ValueError("The available CSV assignment contradicts the literal pilot role. Include "
+                             "both original participants so the direction can be established.")
+    else:
         raise ValueError("Use explicit A/B labels, or include the two original participants with two distinct named groups")
-    print("Group mapping: " + ", ".join(f"{k}={v}" for k,v in mapping.items()), flush=True)
+    if set(mapping) != set(labels):
+        raise ValueError("The validation table must contain exactly the two cohorts represented by the pilot pair")
+    print("Group mapping: " + ", ".join(f"CSV {labels[k]!r} -> pilot {v}" for k,v in mapping.items()), flush=True)
 
     pools = {"A":[], "B":[]}
     removed = dict(original=0, nonvalidation=0, missing=0, ambiguous=0)

@@ -27,10 +27,15 @@ class ValidationReportTest(unittest.TestCase):
                                              any_flags, np.zeros(2, dtype=bool)))
 
         with TemporaryDirectory() as out:
-            write_validation_reports(out, np.array(ids, dtype=np.uint64), observations)
+            write_validation_reports(out, np.array(ids, dtype=np.uint64), observations,
+                                     cohort_labels={"A": "B", "B": "A"})
             with (Path(out) / "replication.csv").open(newline="") as report:
                 rows = list(csv.DictReader(report))
+            with (Path(out) / "participants.csv").open(newline="") as report:
+                roles = {(r["group"], r["source_group_label"]) for r in csv.DictReader(report)}
 
+        self.assertEqual(roles, {("A", "B"), ("B", "A")})
+        self.assertEqual([(r["pilot_a_cohort"], r["pilot_b_cohort"]) for r in rows], [("B", "A")]*2)
         self.assertEqual([row["root_id"] for row in rows], ids)
         self.assertEqual([row["matched_pairs"] for row in rows], ["2", "2"])
         self.assertEqual([row["pairs_with_five_strata"] for row in rows], ["1", "1"])

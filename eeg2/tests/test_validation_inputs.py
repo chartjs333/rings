@@ -67,12 +67,37 @@ class ValidationInputsTest(unittest.TestCase):
         a, b = self.rig(pairs=1)[0]
         self.assertEqual(a["participant_id"], "L7")
 
-    def test_contradiction_and_uncertain_label_mapping(self):
+    def test_reversed_csv_labels_preserve_discovery_roles_and_exclude_originals(self):
         self.table.write_text("participant_id,group\nL1,B\nL2,A\nL3,A\nL4,B\n")
-        with self.assertRaisesRegex(ValueError, "contradicts"):
+        a, b = self.rig(pairs=1)[0]
+        self.assertEqual((a["group"], a["source_group_label"], a["participant_id"]), ("A", "B", "L4"))
+        self.assertEqual((b["group"], b["source_group_label"], b["participant_id"]), ("B", "A", "L3"))
+
+    def test_same_cohort_cannot_define_a_between_cohort_replication(self):
+        self.table.write_text("participant_id,group\nL1,B\nL2,B\nL3,A\nL4,B\n")
+        with self.assertRaises(ValueError):
             self.rig(pairs=1)
-        self.table.write_text("participant_id,group\nL3,label one\nL4,label two\n")
-        with self.assertRaisesRegex(ValueError, "distinct named groups"):
+
+    def test_conflicting_only_anchor_cannot_reverse_mapping(self):
+        self.table.write_text("participant_id,group\nL1,B\nL3,A\nL4,B\n")
+        with self.assertRaises(ValueError):
+            self.rig(pairs=1)
+
+    def test_missing_named_anchors(self):
+        for anchor in ("", "L1,label one\n"):
+            with self.subTest(anchor=anchor):
+                self.table.write_text("participant_id,group\n" + anchor + "L3,label one\nL4,label two\n")
+                with self.assertRaises(ValueError):
+                    self.rig(pairs=1)
+
+    def test_consistent_single_anchor_can_use_literal_labels(self):
+        self.table.write_text("participant_id,group\nL2,B\nL3,A\nL4,B\n")
+        a, b = self.rig(pairs=1)[0]
+        self.assertEqual((a["participant_id"], b["participant_id"]), ("L3", "L4"))
+
+    def test_discovery_aliases_cannot_have_different_csv_groups(self):
+        self.table.write_text("participant_id,group\nL1,B\npersonA,A\nL2,A\nL3,A\nL4,B\n")
+        with self.assertRaises(ValueError):
             self.rig(pairs=1)
 
     def test_manifest_rejects_copy_even_under_new_id(self):

@@ -86,16 +86,19 @@ def execute(args):
         raise ValueError("--manifest resolves its own SET paths; use --data-dir with --groups")
     pairs = validation_pairs(plan, manifest=args.manifest, groups=groups, data_dir=data, pairs=args.pairs,
                              first_seconds=SOURCE_SECONDS, seed=SEED)
+    cohorts = {r["group"]: r["source_group_label"] for r in pairs[0]}
     out = Path(tempfile.mkdtemp(prefix="veog17-validation-", dir=night))
     print(f"Output: {out}", flush=True)
     selections, selected, unmatched = [], [], []
     for i, (a, b) in enumerate(pairs, 1):
-        print(f"Matching pair {i}: {a['participant_id']} (A), {b['participant_id']} (B)", flush=True)
+        print(f"Matching pair {i}: {a['participant_id']} (pilot A, CSV {cohorts['A']}), "
+              f"{b['participant_id']} (pilot B, CSV {cohorts['B']})", flush=True)
         wa, wb, skipped = match_records(a, b, strata=PAIRS, seconds=2, max_ratio=MAX_RATIO)
         selections.append(((a, wa), (b, wb)))
         for r, windows in ((a, wa), (b, wb)):
             for w in windows:
                 selected.append(dict(pair_id=i, participant_id=r["participant_id"], group=r["group"],
+                                     source_group_label=r["source_group_label"],
                                      stratum=w["pair"], **{k:v for k,v in w.items() if k != "pair"}))
         unmatched.extend(dict(pair_id=i, participant_a=a["participant_id"], participant_b=b["participant_id"], **x)
                          for x in skipped)
@@ -109,7 +112,8 @@ def execute(args):
                     discovery_plan_sha256=hashlib.sha256((night/"plan.json").read_bytes()).hexdigest(),
                     code_sha256={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in code_paths},
                     graph_sha256=plan["graph_sha256"], group_table_sha256=hashlib.sha256(table.read_bytes()).hexdigest(),
-                    selected_participant_pairs=pairs, planned_strata_per_pair=PAIRS, seconds_per_recording=SOURCE_SECONDS,
+                    pilot_role_to_csv_cohort=cohorts, selected_participant_pairs=pairs,
+                    planned_strata_per_pair=PAIRS, seconds_per_recording=SOURCE_SECONDS,
                     max_veog_amplitude_ratio=MAX_RATIO, warmup_ms=WARMUP_MS, scored_ms=OBSERVATION_MS,
                     stimulus=plan["stimulus"], threshold=plan["threshold"], minimum_ms=plan["minimum_ms"],
                     scale_uv=plan["scale_uv"], reference=plan["reference"], channels=plan["channels"])
@@ -136,7 +140,7 @@ def execute(args):
                     observations.append((i, r["participant_id"], r["group"], w["pair"], w["condition"],
                                          *candidate_hits(flags, indices, plan["channels"])))
         # Leave readable results for every fully processed pair even if a later recording fails.
-        write_validation_reports(out, roots, observations)
+        write_validation_reports(out, roots, observations, cohort_labels=cohorts)
     print(f"Done: {out}", flush=True)
 
 
