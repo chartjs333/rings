@@ -1,4 +1,4 @@
-"""Render MIDI-driven FlyWire activity in independent GPU pitch batches."""
+"""Render MIDI-driven FlyWire activity, amplitude journals and a synchronized WAV."""
 import argparse
 from contextlib import ExitStack
 import hashlib
@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 import numpy as np
 
@@ -67,26 +68,86 @@ def simulate(cp, kernel, graph, nodes, stimulus, threshold, duration, notes, pit
                 old, new = new, old
 
 
+def compile_java(classes, backend):
+    java = shutil.which("java")
+    if not java:
+        raise ValueError("Install JDK 21 or newer and add java to PATH")
+    javac = shutil.which("javac")
+    compiler = [javac] if javac else [java, "-m", "jdk.compiler/com.sun.tools.javac.Main"]
+    sources = [ROOT / "java" / (name + ".java") for name in
+               ("RingsBenchmark", "ChaconneScore", "ChaconneAudio", "ChaconneSimulation", "Chaconne")]
+    sources.append(HERE / "MidiBridge.java")
+    options = ["-encoding", "UTF-8", "-d", str(classes)]
+    if backend == "java":
+        sources.extend([ROOT / "eeg2_java" / "RingsCpu.java", HERE / "MidiCpu.java"])
+        vector = ["--add-modules", "jdk.incubator.vector"]
+        attempt = subprocess.run([*compiler, *vector, *options, *sources,
+                                  ROOT / "eeg2_java" / "RingsVectorKernels.java"],
+                                 capture_output=True, text=True, errors="replace")
+        if attempt.returncode == 0:
+            return [java, *vector, "-cp", str(classes)]
+        print("Vector API compilation unavailable. Trying the scalar CPU kernel.", file=sys.stderr)
+        if attempt.stderr:
+            print(attempt.stderr.rstrip(), file=sys.stderr)
+    # A modular JDK can provide javac through java -m without a javac executable.
+    release = ["--release", "21"] if javac else ["-source", "21", "-target", "21"]
+    subprocess.run([*compiler, *release, *options, *sources], check=True)
+    return [java, "-cp", str(classes)]
+
+
+def gpu_batches(args, cp, duration, notes, batches, stage, tracks, seen_path):
+    setup = time.perf_counter()
+    ids, row, pre, weight = engine.graph(args.graph)
+    match = np.flatnonzero(ids == args.stimulus)
+    if len(match) != 1:
+        raise ValueError("Expected one stimulus root ID")
+    stimulus = int(match[0])
+    graph = tuple(cp.asarray(x) for x in (row, pre, weight))
+    seen = np.zeros(len(ids), "uint8")
+    kernel = cp.RawKernel((ROOT / "eeg2/matrix.cu").read_text(), "matrix_step", options=("--fmad=false",))
+    cp.cuda.get_current_stream().synchronize()
+    setup_seconds = time.perf_counter() - setup
+    measured = []
+    for i, batch in enumerate(batches, 1):
+        start = time.perf_counter()
+        simulate(cp, kernel, graph, len(ids), stimulus, args.threshold, duration, notes, batch,
+                 tracks, stage / f"voices-{i:02d}", seen)
+        cp.cuda.get_current_stream().synchronize()
+        measured.append({"pitches": batch, "simulation_seconds": time.perf_counter() - start})
+    seen.tofile(seen_path)
+    return {"backend": "gpu", "stimulus_index": stimulus, "voice_batches": len(measured),
+            "graph_setup_seconds": setup_seconds, "batches": measured,
+            "simulation_seconds": sum(batch["simulation_seconds"] for batch in measured)}
+
+
 def render(args):
-    import cupy as cp
+    start = time.perf_counter()
+    backend = getattr(args, "backend", "gpu")
+    threads = getattr(args, "threads", 0)
     if args.out.exists():
         raise FileExistsError(args.out)
     if not math.isfinite(args.threshold) or args.threshold < 0 or not 0 <= args.spread_cents <= 50:
         raise ValueError("Invalid threshold or spread")
     if args.tail_ms < 0 or (args.duration_ms is not None and args.duration_ms < 1):
         raise ValueError("Invalid duration")
+    if threads < 0:
+        raise ValueError("--threads must be 0 (automatic) or positive")
+    if backend == "gpu":
+        import cupy as cp
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.out.parent) as temp:
         tmp = Path(temp)
-        stage = tmp/"result"; stage.mkdir()
-        tracks = tmp/"tracks"; tracks.mkdir()
-        compiler = ["javac","--release","21"] if shutil.which("javac") else ["java","-m","jdk.compiler/com.sun.tools.javac.Main"]
-        sources = ["RingsBenchmark","ChaconneScore","ChaconneAudio","ChaconneSimulation","Chaconne"]
-        subprocess.run([*compiler,"-encoding","UTF-8","-d",str(tmp),
-                        *(str(ROOT/"java"/(s+".java")) for s in sources),str(HERE/"MidiBridge.java")],check=True)
-        bridge = ["java","-cp",str(tmp),"MidiBridge"]
-        score = tmp/"score.txt"
-        subprocess.run([*bridge,"score",str(args.midi),str(score)],check=True)
+        stage = tmp / "result"
+        stage.mkdir()
+        tracks = tmp / "tracks"
+        tracks.mkdir()
+        compile_start = time.perf_counter()
+        java = compile_java(tmp, backend)
+        compile_seconds = time.perf_counter() - compile_start
+        # Only MidiCpu needs the Vector module and the larger heap.
+        bridge = [java[0], "-cp", str(tmp), "MidiBridge"]
+        score = tmp / "score.txt"
+        subprocess.run([*bridge, "score", args.midi, score], check=True)
         with score.open() as f:
             duration = int(f.readline()) + args.tail_ms
             if args.duration_ms is not None:
@@ -95,36 +156,53 @@ def render(args):
                 raise ValueError("Duration outside PCM WAV limits")
             notes = {}
             for line in f:
-                pitch,start,end = map(int,line.split())
-                if start < min(end,duration):
-                    notes.setdefault(pitch,[]).append((start,min(end,duration)))
-        ids,row,pre,weight = engine.graph(args.graph)
-        match = np.flatnonzero(ids == args.stimulus)
-        if len(match)!=1:
-            raise ValueError("Expected one stimulus root ID")
+                pitch, begin, end = map(int, line.split())
+                if begin < min(end, duration):
+                    notes.setdefault(pitch, []).append((begin, min(end, duration)))
         with args.graph.open("rb") as f:
             digest = hashlib.sha256()
-            for chunk in iter(lambda:f.read(1048576),b""): digest.update(chunk)
-        graph = tuple(cp.asarray(x) for x in (row,pre,weight))
-        seen = np.zeros(len(ids),"uint8")
-        kernel = cp.RawKernel((ROOT/"eeg2/matrix.cu").read_text(), "matrix_step", options=("--fmad=false",))
-        pitches = sorted(notes)
+            for chunk in iter(lambda: f.read(1048576), b""):
+                digest.update(chunk)
         # An all-rest excerpt still has a silent WAV and a viewable time axis.
-        for off in range(0,max(1,len(pitches)),28):
-            batch = pitches[off:off+28] or [0]
-            folder = stage/f"voices-{off//28+1:02d}"; folder.mkdir()
-            names = [f"MIDI {p}" for p in batch] + ["—"]*(28-len(batch))
-            (folder/"run.json").write_text(json.dumps(dict(samples=duration,channel_names=names,
-                graph_sha256=digest.hexdigest(), pitches=batch, midi=args.midi.name,threshold=args.threshold)),encoding="utf-8")
-            simulate(cp,kernel,graph,len(ids),match[0],args.threshold,duration,notes,batch,tracks,folder,seen)
-        seen.tofile(tmp/"seen")
-        subprocess.run([*bridge,"audio",str(args.graph),str(args.coordinates),str(match[0]),str(tmp/"seen"),
-                        str(tracks),str(stage/"music.wav"),str(duration),str(args.spread_cents)],check=True)
+        pitches = sorted(notes) or [0]
+        batches = [pitches[off:off+28] for off in range(0, len(pitches), 28)]
+        for i, batch in enumerate(batches, 1):
+            folder = stage / f"voices-{i:02d}"
+            folder.mkdir()
+            names = [f"MIDI {p}" for p in batch] + ["—"] * (28-len(batch))
+            meta = dict(samples=duration, channel_names=names, graph_sha256=digest.hexdigest(),
+                        pitches=batch, midi=args.midi.name, threshold=args.threshold)
+            (folder / "run.json").write_text(json.dumps(meta), encoding="utf-8")
+
+        seen = tmp / "seen"
+        if backend == "java":
+            cpu_command = [java[0], "-Xmx4g", "-XX:-UseFMA", *java[1:], "MidiCpu"]
+            subprocess.run([*cpu_command, args.graph, score, str(duration), str(args.stimulus),
+                            str(args.threshold), str(threads), tracks, stage, seen], check=True)
+            cpu_timing = stage / "cpu-timing.json"
+            timing = json.loads(cpu_timing.read_text(encoding="utf-8"))
+            cpu_timing.unlink()
+        else:
+            timing = gpu_batches(args, cp, duration, notes, batches, stage, tracks, seen)
+
+        audio_start = time.perf_counter()
+        subprocess.run([*bridge, "audio", args.graph, args.coordinates, str(timing["stimulus_index"]),
+                        seen, tracks, stage / "music.wav", str(duration), str(args.spread_cents)], check=True)
+        timing.update(duration_ms=duration, compile_seconds=compile_seconds,
+                      audio_seconds=time.perf_counter() - audio_start, render_seconds=time.perf_counter() - start)
+        (stage / "timing.json").write_text(json.dumps(timing, indent=2) + "\n", encoding="utf-8")
         stage.rename(args.out)
+    print(f"Simulation: {timing['simulation_seconds']:.3f} s | "
+          f"Render: {timing['render_seconds']:.3f} s | Music: {duration/1000:g} s | "
+          f"Voice batches: {len(batches)}")
+    print(f"WAV: {(args.out / 'music.wav').resolve()}")
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--backend", choices=("gpu", "java"), default="gpu",
+                   help="GPU (CuPy, default) or multithreaded Java CPU")
+    p.add_argument("--threads", type=int, default=0, help="Java CPU workers (0 = automatic, up to 16)")
     p.add_argument("--midi",type=Path,default=ROOT/"music/bach-chaconne-bwv1004.mid")
     p.add_argument("--graph",type=Path,default=ROOT/".runtime/java_graph/graph.bin")
     p.add_argument("--coordinates",type=Path,default=ROOT/".runtime/chaconne-coordinates.csv")

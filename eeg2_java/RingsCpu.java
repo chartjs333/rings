@@ -1,12 +1,14 @@
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.Phaser;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntConsumer;
 import java.util.stream.IntStream;
 
 /**
@@ -48,6 +50,32 @@ public final class RingsCpu {
     public interface StepObserver {
         /** Called once per step after all nodes are updated; outputs are in original node & channel order. */
         void onStep(int step, double[] outputOrig, double[] phaseOrig);
+    }
+
+    /** Read-only, zero-copy frames. Arrays may only be accessed during the callback. */
+    @FunctionalInterface
+    public interface OutputObserver {
+        /**
+         * Receives consecutive output frames at the end of zero-based step. The previous
+         * frame for step zero is silent. For original node n, r = originalToInternalNode[n].
+         * A set mask bit c corresponds to output[r * stride + c] and original lane
+         * internalToOriginalChannel[c]. Both frames use the same layout.
+         */
+        void onStep(int step, double[] previous, double[] output, int[] previousMasks,
+                    int[] nonzeroMasks, int stride, int[] originalToInternalNode,
+                    int[] internalToOriginalChannel);
+    }
+
+    private static IntConsumer framePublisher(OutputObserver observer, double[][] output,
+            int[][] masks, int stride, int[] nodeOrder, int[] channelOrder) {
+        if (observer == null) return null;
+        int[] nodeMap = nodeOrder != null ? nodeOrder : IntStream.range(0, masks[0].length).toArray();
+        int[] channelMap = channelOrder != null ? channelOrder : IntStream.range(0, CHANNELS).toArray();
+        return step -> {
+            int old = step & 1, next = 1 - old;
+            observer.onStep(step, output[old], output[next], masks[old], masks[next],
+                            stride, nodeMap, channelMap);
+        };
     }
 
     /** Internal hot-loop kernel interface; implemented by ScalarKernel and optional RingsVectorKernels. */
@@ -454,19 +482,29 @@ public final class RingsCpu {
     /** Runs simulation with optional per-step exact amplitude/phase observer (for short verification). */
     public Result run(double[] drive, int warmup, double threshold, int minimum, boolean allPhases,
                       StepObserver observer) {
+        return run(drive, warmup, threshold, minimum, allPhases, observer, null);
+    }
+
+    /** Streams per-step amplitudes for rendering; EEG response scoring is disabled. */
+    public Result runOutputs(double[] drive, OutputObserver observer) {
+        return run(drive, 0, 0.0, 1, false, null, Objects.requireNonNull(observer));
+    }
+
+    private Result run(double[] drive, int warmup, double threshold, int minimum, boolean allPhases,
+                       StepObserver observer, OutputObserver outputObserver) {
         int steps = drive.length / CHANNELS;
         if (drive.length % CHANNELS != 0 || warmup < 0 || warmup >= steps || minimum < 1 ||
             !Double.isFinite(threshold) || threshold < 0)
             throw new IllegalArgumentException("Invalid drive dimensions or scoring parameters");
         for (double u : drive) if (!Double.isFinite(u)) throw new IllegalArgumentException("Nonfinite drive");
         if (tiledMode) {
-            return runTiled(drive, steps, warmup, threshold, minimum, allPhases, observer);
+            return runTiled(drive, steps, warmup, threshold, minimum, allPhases, observer, outputObserver);
         }
-        return runFallbackCsr(drive, steps, warmup, threshold, minimum, allPhases, observer);
+        return runFallbackCsr(drive, steps, warmup, threshold, minimum, allPhases, observer, outputObserver);
     }
 
     private Result runTiled(double[] driveOrig, int steps, int warmup, double threshold, int minimum,
-                            boolean allPhases, StepObserver observer) {
+                            boolean allPhases, StepObserver observer, OutputObserver outputObserver) {
         int[] chOrder = computeChannelOrder(driveOrig, steps);
         double[] drive = new double[steps * CHANNELS];
         for (int t = 0; t < steps; t++) {
@@ -479,12 +517,13 @@ public final class RingsCpu {
         int[] sleepTick = allPhases ? null : new int[slots];
         double[][] output = {new double[nodes * STRIDE], new double[nodes * STRIDE]};
         int[][] activePerm = {new int[nodes], new int[nodes]};
+        IntConsumer publish = framePublisher(outputObserver, output, activePerm, STRIDE, invOrder, chOrder);
         int[] materialized = new int[nodes];
         if (allPhases) Arrays.fill(materialized, ALL);
         int[] sleeping = new int[nodes];
         int[] qualifiedPerm = new int[nodes];
         int[] hasStreak = new int[nodes];
-        int[] streak = new int[slots];
+        int[] streak = outputObserver == null ? new int[slots] : null;
 
         // Optional buffers for per-step observer (allocated only when observer != null)
         double[] obsOut = observer != null ? new double[slots] : null;
@@ -498,6 +537,7 @@ public final class RingsCpu {
 
         Phaser barrier = new Phaser(threads) {
             @Override protected boolean onAdvance(int p, int registeredParties) {
+                if (publish != null) publish.accept(p);
                 nextTile.set(0);
                 return registeredParties == 0;
             }
@@ -519,7 +559,7 @@ public final class RingsCpu {
                         double[] old = output[which], next = output[1 - which];
                         int[] oldActive = activePerm[which], nextActive = activePerm[1 - which];
                         boolean hasPrev = (t != 0);
-                        boolean scoring = (t >= warmup);
+                        boolean scoring = outputObserver == null && t >= warmup;
 
                         while (true) {
                             int tid = nextTile.getAndIncrement();
@@ -664,6 +704,7 @@ public final class RingsCpu {
                         if (threads > 1) {
                             if (barrier.arriveAndAwaitAdvance() < 0) return;
                         } else {
+                            if (publish != null) publish.accept(t);
                             nextTile.set(0);
                         }
 
@@ -727,23 +768,29 @@ public final class RingsCpu {
 
     /** Exact CSR-Pull engine for small or non-strictly-sorted graphs (zero graph setup overhead). */
     private Result runFallbackCsr(double[] drive, int steps, int warmup, double threshold, int minimum,
-                                  boolean allPhases, StepObserver observer) {
+                                  boolean allPhases, StepObserver observer, OutputObserver outputObserver) {
         int slots = nodes * CHANNELS;
         double[] phase = new double[slots];
         int[] sleepTick = allPhases ? null : new int[slots];
         double[][] output = {new double[slots], new double[slots]};
         int[][] activeArr = {new int[nodes], new int[nodes]};
+        IntConsumer publish = framePublisher(outputObserver, output, activeArr, CHANNELS, null, null);
         int[] materialized = new int[nodes];
         if (allPhases) Arrays.fill(materialized, ALL);
         int[] sleeping = new int[nodes];
         int[] qualified = new int[nodes];
         int[] hasStreak = new int[nodes];
-        int[] streak = new int[slots];
+        int[] streak = outputObserver == null ? new int[slots] : null;
         double[] obsPhase = observer != null ? new double[slots] : null;
 
         int threads = Math.min(workerCount, nodes);
         long[] workerUpdates = new long[threads];
-        Phaser barrier = new Phaser(threads);
+        Phaser barrier = publish == null ? new Phaser(threads) : new Phaser(threads) {
+            @Override protected boolean onAdvance(int step, int registeredParties) {
+                publish.accept(step);
+                return registeredParties == 0;
+            }
+        };
         Runnable[] tasks = new Runnable[threads];
 
         for (int wid = 0; wid < threads; wid++) {
@@ -760,7 +807,7 @@ public final class RingsCpu {
                         double[] old = output[which], next = output[1 - which];
                         int[] oldActive = activeArr[which], nextActive = activeArr[1 - which];
                         boolean hasPrev = (t != 0);
-                        boolean scoring = (t >= warmup);
+                        boolean scoring = outputObserver == null && t >= warmup;
 
                         for (int n = first; n < limit; n++) {
                             boolean isStim = (n == stimulus);
@@ -880,6 +927,7 @@ public final class RingsCpu {
                             nextActive[n] = activeNow;
                         }
                         sharedPhase = advance(sharedPhase, 0.0);
+                        if (threads == 1 && publish != null) publish.accept(t);
                         if (threads > 1 && barrier.arriveAndAwaitAdvance() < 0) return;
 
                         if (observer != null) {
