@@ -161,6 +161,9 @@ def simulate_maps(cp, args, row, pre, weights, drive, stimulus):
     from scipy.sparse import csr_matrix
     samples, channels = drive.shape
     nodes = len(row) - 1
+    warmup = getattr(args, "warmup_ms", 0)
+    if not 0 <= warmup < samples:
+        raise ValueError("Map warmup must leave at least one scored tick")
     if not 1 <= args.min_duration_ms <= np.iinfo(np.int32).max:
         raise ValueError("Invalid response duration")
     shape = (nodes, channels)
@@ -193,6 +196,9 @@ def simulate_maps(cp, args, row, pre, weights, drive, stimulus):
             raise ValueError("Nonfinite EEG input")
         inputs = cp.asarray(chunk)
         for t in range(len(chunk)):
+            if warmup and begin + t == warmup:
+                # Qualifications start here. Physical states and pending notifications continue.
+                streak.fill(0)
             count.fill(0)
             step((blocks,), (256,), (np.int32(nodes), *incoming, old, new, phase, inputs[t],
                                       *settings, streak, dirty, occupied, cached, count, events_buffer, invalid))
@@ -211,7 +217,7 @@ def simulate_maps(cp, args, row, pre, weights, drive, stimulus):
             last_report = now
     elapsed = time.perf_counter() - start
     flags = (streak >= args.min_duration_ms).get().T
-    write_response_flags(args.output, flags, samples, args.min_duration_ms, args.threshold)
+    write_response_flags(args.output, flags, samples - warmup, args.min_duration_ms, args.threshold)
     print(f"EEG2: {samples} steps, 28 channels together, {elapsed:.3f} simulation seconds")
 
 
@@ -229,6 +235,8 @@ def simulate(args):
             args.drive.stat().st_size != 16 + samples*28*8):
         raise ValueError("Invalid EEG drive")
     drive = np.memmap(args.drive, "<f8", "r", offset=16, shape=(samples, 28))
+    if getattr(args, "warmup_ms", 0) and not getattr(args, "maps_only", False):
+        raise ValueError("--warmup-ms is supported only for --maps-only response flags")
     if getattr(args, "maps_only", False):
         if os.environ.get("RINGS_EEG2_BACKEND", "queue") != "queue":
             raise ValueError("--maps-only requires the queue backend")
@@ -410,6 +418,8 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser()
     for key in ("graph", "drive", "output", "responders-csv", "trace", "trace-ids"):
         p.add_argument("--"+key, type=Path, required=key in ("graph","drive","output"))
+    p.add_argument("--warmup-ms", type=int, default=0,
+                   help="Initial maps-only ticks to simulate before starting response qualification")
     p.add_argument("--profile-queue", action="store_true")
     p.add_argument("--profile-silence", action="store_true")
     modes = p.add_mutually_exclusive_group()
