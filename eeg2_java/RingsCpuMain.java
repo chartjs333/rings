@@ -1,35 +1,42 @@
-import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
-import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
-/** CLI for the EEG2 CPU maps engine. All three binary formats match eeg2/engine.py. */
+/**
+ * CLI for the EEG2 CPU maps engine. All three binary formats match
+ * eeg2/engine.py.
+ */
 public final class RingsCpuMain {
     private static final int CHANNELS = 28;
     private static final int BUFFER_SIZE = 128 * 1024;
     private static final Set<String> OPTIONS = Set.of(
             "--graph", "--drive", "--stimulus", "--output", "--threshold",
-            "--min-duration-ms", "--warmup-ms", "--threads", "--jit-warmup-steps");
+            "--min-duration-ms", "--warmup-ms", "--threads", "--jit-warmup-steps",
+            "--step-hashes");
     private static final String USAGE = """
             java RingsCpuMain --graph GRAPH --drive DRIVE --stimulus ROOT_ID --output PREFIX
-                [--threads 4] [--threshold 0.001] [--min-duration-ms 5]
+                [--threads 0] [--threshold 0.001] [--min-duration-ms 5]
                 [--warmup-ms 0] [--jit-warmup-steps 100] [--all-phases]
+                [--step-hashes PATH]
+            --threads 0 uses available CPU processors (capped at 16).
             --warmup-ms advances model state before scoring.
             --jit-warmup-steps runs a separate disposable simulation before timing.
             """;
 
-    private record Graph(int[] row, int[] pre, double[] weights, int stimulus) {}
+    private record Graph(int[] row, int[] pre, double[] weights, int stimulus) {
+    }
 
     public static void main(String[] args) {
         if (Arrays.asList(args).contains("--help")) {
@@ -59,7 +66,7 @@ public final class RingsCpuMain {
                 throw new IllegalArgumentException("Unknown option or missing value: " + key);
             }
         }
-        for (String key : new String[] {"--graph", "--drive", "--stimulus", "--output"}) {
+        for (String key : new String[] { "--graph", "--drive", "--stimulus", "--output" }) {
             if (!opts.containsKey(key)) {
                 throw new IllegalArgumentException("Missing " + key);
             }
@@ -67,93 +74,147 @@ public final class RingsCpuMain {
         return opts;
     }
 
-    private static DataInputStream input(Path path) throws IOException {
-        return new DataInputStream(new BufferedInputStream(Files.newInputStream(path), BUFFER_SIZE));
-    }
-
-    private static void expectMagic(DataInputStream in, String magic) throws IOException {
-        if (!Arrays.equals(in.readNBytes(8), magic.getBytes(StandardCharsets.US_ASCII))) {
-            throw new IOException("Expected " + magic + " header");
+    private static void readFully(FileChannel ch, ByteBuffer buf) throws IOException {
+        while (buf.hasRemaining()) {
+            if (ch.read(buf) < 0)
+                throw new IOException("Unexpected EOF in binary input");
         }
-    }
-
-    private static long readLong(DataInputStream in) throws IOException {
-        return Long.reverseBytes(in.readLong());
-    }
-
-    private static int readInt(DataInputStream in) throws IOException {
-        return Integer.reverseBytes(in.readInt());
-    }
-
-    private static double readFiniteDouble(DataInputStream in) throws IOException {
-        double value = Double.longBitsToDouble(readLong(in));
-        if (!Double.isFinite(value)) {
-            throw new IOException("Nonfinite value in binary input");
-        }
-        return value;
     }
 
     private static Graph readGraph(Path path, long stimulusId) throws IOException {
-        try (DataInputStream in = input(path)) {
-            expectMagic(in, "RINGSCSR");
-            long nodes = readLong(in);
-            long edges = readLong(in);
+        try (FileChannel ch = FileChannel.open(path, StandardOpenOption.READ)) {
+            long size = ch.size();
+            if (size < 24)
+                throw new IOException("Truncated graph header");
+            ByteBuffer hdr = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
+            readFully(ch, hdr);
+            hdr.flip();
+            byte[] magic = new byte[8];
+            hdr.get(magic);
+            if (!Arrays.equals(magic, "RINGSCSR".getBytes(StandardCharsets.US_ASCII))) {
+                throw new IOException("Expected RINGSCSR header");
+            }
+            long nodes = hdr.getLong();
+            long edges = hdr.getLong();
             if (nodes < 1 || nodes > Integer.MAX_VALUE / CHANNELS || edges < 0 ||
-                    edges > Integer.MAX_VALUE - 8 || Files.size(path) != 32 + 16 * nodes + 12 * edges) {
+                    edges > Integer.MAX_VALUE - 8 || size != 32 + 16 * nodes + 12 * edges) {
                 throw new IOException("Invalid or unsupported graph dimensions or length");
             }
             int n = (int) nodes;
             int m = (int) edges;
+            ByteBuffer buf = ByteBuffer.allocate(1 << 20).order(ByteOrder.LITTLE_ENDIAN);
+
             int stimulus = -1;
-            for (int i = 0; i < n; i++) {
-                if (readLong(in) == stimulusId) {
-                    if (stimulus >= 0) {
-                        throw new IOException("Duplicate stimulus root");
+            int remaining = n, idx = 0;
+            while (remaining > 0) {
+                int take = Math.min(remaining, buf.capacity() / 8);
+                buf.clear().limit(take * 8);
+                readFully(ch, buf);
+                buf.flip();
+                for (int k = 0; k < take; k++, idx++) {
+                    if (buf.getLong() == stimulusId) {
+                        if (stimulus >= 0)
+                            throw new IOException("Duplicate stimulus root");
+                        stimulus = idx;
                     }
-                    stimulus = i;
                 }
+                remaining -= take;
             }
-            if (stimulus == -1) {
+            if (stimulus == -1)
                 throw new IOException("Stimulus root absent from graph");
-            }
+
             int[] row = new int[n + 1];
-            for (int i = 0; i < row.length; i++) {
-                long offset = readLong(in);
-                if (offset < 0 || offset > m || (i == 0 ? offset != 0 : offset < row[i - 1])) {
-                    throw new IOException("Invalid CSR row offset at index " + i);
+            remaining = n + 1;
+            idx = 0;
+            while (remaining > 0) {
+                int take = Math.min(remaining, buf.capacity() / 8);
+                buf.clear().limit(take * 8);
+                readFully(ch, buf);
+                buf.flip();
+                for (int k = 0; k < take; k++, idx++) {
+                    long offset = buf.getLong();
+                    if (offset < 0 || offset > m || (idx == 0 ? offset != 0 : offset < row[idx - 1])) {
+                        throw new IOException("Invalid CSR row offset at index " + idx);
+                    }
+                    row[idx] = (int) offset;
                 }
-                row[i] = (int) offset;
+                remaining -= take;
             }
-            if (row[n] != m) {
+            if (row[n] != m)
                 throw new IOException("Last CSR offset differs from edge count");
-            }
+
             int[] pre = new int[m];
-            for (int i = 0; i < m; i++) {
-                pre[i] = readInt(in);
-                if (pre[i] < 0 || pre[i] >= n) {
-                    throw new IOException("Invalid presynaptic node at edge " + i);
+            remaining = m;
+            idx = 0;
+            while (remaining > 0) {
+                int take = Math.min(remaining, buf.capacity() / 4);
+                buf.clear().limit(take * 4);
+                readFully(ch, buf);
+                buf.flip();
+                buf.asIntBuffer().get(pre, idx, take);
+                for (int k = idx; k < idx + take; k++) {
+                    if (pre[k] < 0 || pre[k] >= n)
+                        throw new IOException("Invalid presynaptic node at edge " + k);
                 }
+                idx += take;
+                remaining -= take;
             }
+
             double[] weights = new double[m];
-            for (int i = 0; i < m; i++) {
-                weights[i] = readFiniteDouble(in);
+            remaining = m;
+            idx = 0;
+            while (remaining > 0) {
+                int take = Math.min(remaining, buf.capacity() / 8);
+                buf.clear().limit(take * 8);
+                readFully(ch, buf);
+                buf.flip();
+                buf.asDoubleBuffer().get(weights, idx, take);
+                for (int k = idx; k < idx + take; k++) {
+                    if (!Double.isFinite(weights[k]))
+                        throw new IOException("Nonfinite value in binary input");
+                }
+                idx += take;
+                remaining -= take;
             }
             return new Graph(row, pre, weights, stimulus);
         }
     }
 
     private static double[] readDrive(Path path) throws IOException {
-        try (DataInputStream in = input(path)) {
-            expectMagic(in, "RINGSEEG");
-            int samples = readInt(in);
-            int channels = readInt(in);
+        try (FileChannel ch = FileChannel.open(path, StandardOpenOption.READ)) {
+            long size = ch.size();
+            if (size < 16)
+                throw new IOException("Truncated EEG header");
+            ByteBuffer hdr = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+            readFully(ch, hdr);
+            hdr.flip();
+            byte[] magic = new byte[8];
+            hdr.get(magic);
+            if (!Arrays.equals(magic, "RINGSEEG".getBytes(StandardCharsets.US_ASCII))) {
+                throw new IOException("Expected RINGSEEG header");
+            }
+            int samples = hdr.getInt();
+            int channels = hdr.getInt();
             if (samples < 1 || samples > (Integer.MAX_VALUE - 8) / CHANNELS || channels != CHANNELS ||
-                    Files.size(path) != 16 + 8L * samples * channels) {
+                    size != 16 + 8L * samples * channels) {
                 throw new IOException("Invalid EEG dimensions or length");
             }
-            double[] drive = new double[samples * channels];
-            for (int i = 0; i < drive.length; i++) {
-                drive[i] = readFiniteDouble(in);
+            int total = samples * channels;
+            double[] drive = new double[total];
+            ByteBuffer buf = ByteBuffer.allocate(1 << 20).order(ByteOrder.LITTLE_ENDIAN);
+            int remaining = total, idx = 0;
+            while (remaining > 0) {
+                int take = Math.min(remaining, buf.capacity() / 8);
+                buf.clear().limit(take * 8);
+                readFully(ch, buf);
+                buf.flip();
+                buf.asDoubleBuffer().get(drive, idx, take);
+                for (int k = idx; k < idx + take; k++) {
+                    if (!Double.isFinite(drive[k]))
+                        throw new IOException("Nonfinite value in binary input");
+                }
+                idx += take;
+                remaining -= take;
             }
             return drive;
         }
@@ -184,15 +245,21 @@ public final class RingsCpuMain {
         Map<String, String> opts = options(args);
         boolean allPhases = opts.containsKey("--all-phases");
         long stimulusId = Long.parseUnsignedLong(opts.get("--stimulus"));
-        int threads = Integer.parseInt(opts.getOrDefault("--threads", "4"));
+        int threadsRequested = Integer.parseInt(opts.getOrDefault("--threads", "0"));
+        int threads = threadsRequested == 0
+                ? Math.max(1, Math.min(Runtime.getRuntime().availableProcessors(), 16))
+                : threadsRequested;
         int minimum = Integer.parseInt(opts.getOrDefault("--min-duration-ms", "5"));
         int warmup = Integer.parseInt(opts.getOrDefault("--warmup-ms", "0"));
         int jitRequested = Integer.parseInt(opts.getOrDefault("--jit-warmup-steps", "100"));
         double threshold = Double.parseDouble(opts.getOrDefault("--threshold", "0.001"));
-        if (threads < 1 || minimum < 1 || warmup < 0 || jitRequested < 0 ||
+        if (threadsRequested < 0 || threads < 1 || minimum < 1 || warmup < 0 || jitRequested < 0 ||
                 !(threshold >= 0) || !Double.isFinite(threshold)) {
             throw new IllegalArgumentException("Invalid threads, threshold, duration or warmup");
         }
+        Path stepHashesPath = opts.containsKey("--step-hashes")
+                ? Path.of(opts.get("--step-hashes")).toAbsolutePath()
+                : null;
         Path prefix = Path.of(opts.get("--output")).toAbsolutePath();
         Path map = Path.of(prefix + ".responses.bin");
         Path timing = Path.of(prefix + ".timing.json");
@@ -202,7 +269,10 @@ public final class RingsCpuMain {
         Files.createDirectories(prefix.getParent());
         long started = System.nanoTime();
         Graph graph = readGraph(Path.of(opts.get("--graph")), stimulusId);
+        int graphNodes = graph.row.length - 1;
+        int graphEdges = graph.pre.length;
         RingsCpu engine = new RingsCpu(graph.row, graph.pre, graph.weights, graph.stimulus, threads);
+        graph = null; // Allow CSR input buffers to be collected before simulation when tiled.
         double graphSeconds = secondsSince(started);
         double[] drive = readDrive(Path.of(opts.get("--drive")));
         int steps = drive.length / CHANNELS;
@@ -217,13 +287,43 @@ public final class RingsCpuMain {
             engine.run(prefixDrive, 0, threshold, minimum, allPhases);
             jitSeconds = secondsSince(started);
         }
+        StringBuilder hashOut = stepHashesPath != null ? new StringBuilder() : null;
+        RingsCpu.StepObserver observer = stepHashesPath == null ? null : (step, outArr, phArr) -> {
+            long outHash = 0xcbf29ce484222325L;
+            long phHash = 0xcbf29ce484222325L;
+            double sum = 0.0, max = 0.0;
+            int nnz = 0;
+            for (int i = 0; i < outArr.length; i++) {
+                double v = outArr[i];
+                long vb = Double.doubleToRawLongBits(v);
+                long pb = Double.doubleToRawLongBits(phArr[i]);
+                outHash = (outHash ^ vb) * 0x100000001b3L;
+                phHash = (phHash ^ pb) * 0x100000001b3L;
+                sum += v;
+                if (v > max)
+                    max = v;
+                if (v != 0.0)
+                    nnz++;
+            }
+            hashOut.append(String.format(Locale.ROOT,
+                    "{\"step\":%d,\"out_hash\":\"%016x\",\"phase_hash\":\"%016x\",\"sum\":%.17g,\"max\":%.17g,\"nnz\":%d}%n",
+                    step, outHash, phHash, sum, max, nnz));
+        };
         started = System.nanoTime();
-        RingsCpu.Result result = engine.run(drive, warmup, threshold, minimum, allPhases);
+        RingsCpu.Result result = engine.run(drive, warmup, threshold, minimum, allPhases, observer);
         double simulationSeconds = secondsSince(started);
-        String json = String.format(Locale.ROOT, """
-                {"backend":"java-cpu-events","phase_mode":"%s","threads":%d,"nodes":%d,"edges":%d,"channels":%d,"steps":%d,"scored_steps":%d,"model_warmup_ms":%d,"jit_warmup_steps":%d,"graph_setup_seconds":%.9f,"jit_warmup_seconds":%.9f,"simulation_seconds":%.9f,"materialized_lanes":%d,"neuron_lane_updates":%d}
-                """, allPhases ? "all" : "shared", threads, graph.row.length - 1, graph.pre.length, CHANNELS, steps, steps - warmup, warmup,
-                jitSteps, graphSeconds, jitSeconds, simulationSeconds, result.materializedLanes(), result.neuronLaneUpdates());
+        if (stepHashesPath != null) {
+            Files.createDirectories(stepHashesPath.getParent());
+            Files.writeString(stepHashesPath, hashOut.toString(), StandardCharsets.UTF_8);
+        }
+        String json = String.format(Locale.ROOT,
+                """
+                        {"backend":"java-cpu-events","simd_kernel":"%s","phase_mode":"%s","threads":%d,"nodes":%d,"edges":%d,"channels":%d,"steps":%d,"scored_steps":%d,"model_warmup_ms":%d,"jit_warmup_steps":%d,"graph_setup_seconds":%.9f,"jit_warmup_seconds":%.9f,"simulation_seconds":%.9f,"materialized_lanes":%d,"neuron_lane_updates":%d}
+                        """,
+                engine.kernelName(), allPhases ? "all" : "shared", threads, graphNodes, graphEdges, CHANNELS, steps,
+                steps - warmup, warmup,
+                jitSteps, graphSeconds, jitSeconds, simulationSeconds, result.materializedLanes(),
+                result.neuronLaneUpdates());
 
         Path stagedMap = Files.createTempFile(prefix.getParent(), ".rings-map-", ".tmp");
         try {

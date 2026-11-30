@@ -80,11 +80,26 @@ def compile_engine(classes):
     if not java:
         raise ValueError("Install JDK 21+ and add java to PATH")
     javac = shutil.which("javac")
-    compiler = ([javac, "--release", "21"] if javac else
-                [java, "-m", "jdk.compiler/com.sun.tools.javac.Main", "-source", "21", "-target", "21"])
-    subprocess.run([*compiler, "-encoding", "UTF-8", "-d", str(classes),
-                    str(HERE / "RingsCpu.java"), str(HERE / "RingsCpuMain.java")], check=True)
-    return [java, "-Xmx2g", "-XX:-UseFMA", "-cp", str(classes), "RingsCpuMain"]
+    vec_source = HERE / "RingsVectorKernels.java"
+    use_vector = False
+    if vec_source.exists():
+        vec_compiler = ([javac, "--add-modules", "jdk.incubator.vector"] if javac else
+                        [java, "-m", "jdk.compiler/com.sun.tools.javac.Main",
+                         "--add-modules", "jdk.incubator.vector"])
+        attempt = subprocess.run([*vec_compiler, "-encoding", "UTF-8", "-d", str(classes),
+                                  str(HERE / "RingsCpu.java"), str(HERE / "RingsCpuMain.java"),
+                                  str(vec_source)], capture_output=True, text=True)
+        use_vector = (attempt.returncode == 0)
+    if not use_vector:
+        compiler = ([javac, "--release", "21"] if javac else
+                    [java, "-m", "jdk.compiler/com.sun.tools.javac.Main", "-source", "21", "-target", "21"])
+        subprocess.run([*compiler, "-encoding", "UTF-8", "-d", str(classes),
+                        str(HERE / "RingsCpu.java"), str(HERE / "RingsCpuMain.java")], check=True)
+    cmd = [java, "-Xmx4g", "-XX:-UseFMA"]
+    if use_vector:
+        cmd.extend(["--add-modules", "jdk.incubator.vector"])
+    cmd.extend(["-cp", str(classes), "RingsCpuMain"])
+    return cmd
 
 
 def gpu_timings(values, metas):
@@ -162,7 +177,7 @@ def response_flags(prefix, nodes, samples, cfg):
 
 def benchmark(args):
     started = time.perf_counter()
-    if args.threads < 1 or args.jit_warmup_steps < 0:
+    if args.threads < 0 or args.jit_warmup_steps < 0:
         raise ValueError("Invalid worker count or JIT warmup length")
     graph = args.graph.resolve(strict=True)
     roots, _, graph_hash = gr._read_graph(graph)
@@ -206,7 +221,7 @@ def benchmark(args):
                     cpu_seconds = timing["simulation_seconds"]
                     flags = response_flags(prefix, len(roots), info["samples"], cfg)
                     entry = dict(recording_id=rid, graph_sha256=graph_hash, drive_sha256=info["output_sha256"],
-                                 samples=info["samples"], nodes=len(roots), channels=28, threads=args.threads,
+                                 samples=info["samples"], nodes=len(roots), channels=28, threads=timing["threads"],
                                  simulation_seconds=cpu_seconds, java_wall_seconds=java_wall, timing=timing,
                                  response_sha256=file_hash(prefix.with_suffix(".responses.bin")))
                     print(f"{rid}: CPU simulation {cpu_seconds:.3f} s; Java process {java_wall:.3f} s", flush=True)
@@ -263,7 +278,8 @@ def main():
     p.add_argument("--montage", type=Path, help="28-channel montage CSV (required without saved results)")
     p.add_argument("--graph", type=Path, required=True)
     p.add_argument("--out", type=Path, help="New directory (default: a unique directory in the current folder)")
-    p.add_argument("--threads", type=int, default=4)
+    p.add_argument("--threads", type=int, default=0,
+                   help="Worker threads (0 = auto, uses available CPU processors up to 16)")
     p.add_argument("--jit-warmup-steps", type=int, default=100)
     p.add_argument("--compare-all-phases", action="store_true",
                    help="Also time a second JVM with identical inputs and the shared-phase optimization disabled")
