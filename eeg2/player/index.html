@@ -1,8 +1,68 @@
 <!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>FlyWire · ЭЭГ</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#10191f;color:#ecf5f6;font:16px system-ui,sans-serif}main{max-width:1160px;margin:auto;padding:22px}header,.controls{display:flex;align-items:center;gap:15px;flex-wrap:wrap}header{justify-content:space-between}h1{font-size:24px;font-weight:560}canvas{width:100%;height:58vh;display:block;background:#070f16;border-radius:12px;touch-action:none}.controls{margin:14px 0}button,select{font:inherit;color:inherit;border:1px solid #536474;border-radius:7px;background:#1a2834;padding:7px}button{cursor:pointer}input[type=range]{width:100%;accent-color:#57dac7}p,small{color:#bdcbd0}output{font-variant-numeric:tabular-nums}#legend{color:#ffca75}
-</style><main><header><h1>FlyWire · Активность нейронов</h1><span id="recording"></span></header>
-<canvas id="view" aria-label="Трёхмерные координаты нейронов FlyWire"></canvas>
-<p id="legend"></p><input type="range" id="time" aria-label="Время в миллисекундах" value="0" min="0" step="1">
-<div class="controls"><button id="play" disabled>▶ Пуск</button><output id="clock"></output><label>Канал <select id="channel"></select></label><label>Скорость <select id="speed"><option value="0.01">0,01×</option><option value="0.1" selected>0,1×</option><option value="1">1×</option></select></label><button id="reset">Сбросить вид</button></div>
-<p id="status" role="status">Загрузка записи…</p><small>Вращение — перетаскивание, масштаб — колесо. Одна точка — анатомическая позиция нейрона FlyWire v783.</small></main><script type="module" src="/player.js"></script></html>
+*{box-sizing:border-box}body{margin:0;background:#10191f;color:#ecf5f6;font:15px system-ui,sans-serif}main{max-width:1420px;margin:auto;padding:18px 22px}header,.controls,.live-bar,.slot-grid{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between}h1{font-size:22px;font-weight:560;margin:0}
+.stage{position:relative;width:100%;height:62vh;min-height:420px;background:#070f16;border-radius:12px;overflow:hidden;border:1px solid #243645}
+canvas{width:100%;height:100%;display:block;touch-action:none}
+#labels{position:absolute;inset:0;pointer-events:none;display:grid}
+.pane-label{position:relative;border:1px solid rgba(120,165,190,.16);padding:8px 10px;display:flex;flex-direction:column;justify-content:space-between}
+.pane-top{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:13px;background:rgba(7,15,22,.68);padding:4px 8px;border-radius:6px;backdrop-filter:blur(2px)}
+.pane-bot{align-self:flex-start;font-size:12px;color:#bdcbd0;background:rgba(7,15,22,.65);padding:3px 7px;border-radius:5px;font-variant-numeric:tabular-nums}
+.badge{padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;letter-spacing:.02em}
+.badge-wt{background:#123c3a;color:#62f0dc;border:1px solid #2a7e77}
+.badge-het{background:#472024;color:#ff9b9b;border:1px solid #96454d}
+.badge-other{background:#233240;color:#b8d2e6;border:1px solid #4d677f}
+.controls,.live-bar{margin:12px 0}
+.live-panel{display:none;margin:10px 0 6px;padding:12px 14px;background:#15222c;border:1px solid #2b4052;border-radius:10px}
+.progress-wrap{width:100%;height:8px;background:#0b1319;border-radius:999px;overflow:hidden;margin-top:6px}
+.progress-fill{height:100%;width:0%;background:linear-gradient(90deg,#3ec9b4,#ffca75);transition:width .25s ease}
+.slot-grid{margin-top:10px;display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:8px}
+.slot-card{background:#101b23;border:1px solid #2c4153;border-radius:8px;padding:7px 9px;display:flex;align-items:center;gap:6px;font-size:13px}
+.slot-card select{flex:1;min-width:0;padding:4px 6px;font-size:13px}
+button,select{font:inherit;color:inherit;border:1px solid #536474;border-radius:7px;background:#1a2834;padding:6px 10px}button{cursor:pointer}button:hover{background:#223444}
+input[type=range]{accent-color:#57dac7}#time{width:100%}p,small{color:#bdcbd0;margin:6px 0}output{font-variant-numeric:tabular-nums}#legend{color:#ffca75}
+.hidden{display:none!important}
+</style>
+<main>
+<header><h1>FlyWire · Активность нейронов</h1><span id="recording"></span></header>
+<div class="stage"><canvas id="view" aria-label="Трёхмерные координаты нейронов FlyWire"></canvas><div id="labels"></div></div>
+<p id="legend"></p>
+
+<section id="offlinePanel">
+  <input type="range" id="time" aria-label="Время в миллисекундах" value="0" min="0" step="1">
+  <div class="controls">
+    <button id="play" disabled>▶ Пуск</button>
+    <output id="clock"></output>
+    <label>Канал <select id="channel"></select></label>
+    <label>Скорость <select id="speed"><option value="0.01">0,01×</option><option value="0.1" selected>0,1×</option><option value="1">1×</option></select></label>
+    <button id="reset">Сбросить вид</button>
+  </div>
+</section>
+
+<section id="livePanel" class="live-panel">
+  <div class="live-bar">
+    <label>Мозгов на экране
+      <select id="layoutCount">
+        <option value="1">1 мозг</option>
+        <option value="2" selected>2 мозга (рядом)</option>
+        <option value="4">4 мозга (2×2)</option>
+        <option value="8">8 мозгов (4×2)</option>
+      </select>
+    </label>
+    <button id="presetWtHet" title="Поставить Wildtype и Heterozygous рядом на одном канале">Wildtype vs Heterozygous</button>
+    <label><input type="checkbox" id="syncChannel" checked> Общий канал <select id="globalChannel"></select></label>
+    <label>Общая шкала амплитуд <input type="range" id="ampScale" min="-4" max="0" step="0.05" value="-2.4"><output id="ampScaleOut"></output></label>
+    <button id="livePause">Ⅱ Пауза потока</button>
+    <button id="resetLive">Сбросить вид</button>
+  </div>
+  <div style="display:flex;justify-content:space-between;align-items:center;font-size:13px;color:#d6e5ea">
+    <span id="groupProgressText">Прогресс группы: 0 / 0</span>
+    <span id="groupThroughput">Пропускная способность: —</span>
+  </div>
+  <div class="progress-wrap"><div id="groupProgressBar" class="progress-fill"></div></div>
+  <div id="slotControls" class="slot-grid"></div>
+</section>
+
+<p id="status" role="status">Загрузка…</p>
+<small>Вращение — перетаскивание, масштаб — колесо (синхронно для всех отображаемых мозгов). Одна точка — реальная 3D-позиция нейрона FlyWire v783. Одинаковая цветовая шкала амплитуд применяется ко всем пациентам.</small>
+</main>
+<script type="module" src="/player.js"></script></html>
