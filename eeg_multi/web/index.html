@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RINGS EEG — Пульт управления расчётом</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script>window.__RINGS_TOKEN__ = "__RINGS_SESSION_TOKEN__";</script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="logo-dot"></div>
+      <div>
+        <h1>RINGS EEG — Пульт управления</h1>
+        <p class="subtitle">Пакетная обработка ЭЭГ на коннектоме FlyWire v783 (без командной строки)</p>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <div id="diskBadges" class="disk-badges"></div>
+      <span id="statusPill" class="pill pill-idle">Загрузка...</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="alertBox" class="alert hidden"></div>
+
+    <!-- HERO CONTROL CARD -->
+    <section class="card hero-card">
+      <div class="cohort-header">
+        <div>
+          <h2 id="cohortHeadline">Прогресс когорты: 0 / 0 пациентов</h2>
+          <div id="cohortSub" class="muted">Укажите путь к manifest.json в настройках ниже</div>
+        </div>
+        <div id="groupPills" class="group-pills"></div>
+      </div>
+
+      <div class="progress-wrap big-progress">
+        <div id="cohortBar" class="progress-bar" style="width: 0%"></div>
+      </div>
+
+      <!-- LIVE ACTIVE PATIENT BOX -->
+      <div id="liveBox" class="live-box hidden">
+        <div class="live-top">
+          <div>
+            <span class="live-tag" id="liveTag">РАСЧЁТ</span>
+            <strong id="liveLabel">—</strong>
+          </div>
+          <div class="live-metrics">
+            <span id="liveMs">0 / 60000 ms (0%)</span>
+            <span id="liveSpeed">— pat-s/s</span>
+            <span id="liveEta">ETA: —</span>
+            <span id="liveHeap">Heap: —</span>
+          </div>
+        </div>
+        <div class="progress-wrap">
+          <div id="liveBar" class="progress-bar progress-live" style="width: 0%"></div>
+        </div>
+        <div class="live-foot">
+          <span id="liveChannels">Активные каналы: —</span>
+          <span id="liveCkpt">Последний чекпоинт: —</span>
+          <span id="liveSaved">Последний сохранённый: —</span>
+        </div>
+      </div>
+
+      <div id="cooldownBox" class="cooldown-box hidden">
+        <strong>❄ Охлаждение ноутбука (0% CPU):</strong>
+        <span id="cooldownText">Ожидание...</span>
+      </div>
+
+      <!-- MAIN ACTION BUTTONS -->
+      <div class="actions-row">
+        <button id="btnStart" class="btn btn-primary btn-lg">
+          ▶ Запустить / Продолжить расчёт
+        </button>
+        <button id="btnPause" class="btn btn-warn btn-lg hidden">
+          ⏸ Пауза для охлаждения (0% CPU)
+        </button>
+        <button id="btnResume" class="btn btn-primary btn-lg hidden">
+          ▶ Снять паузу и продолжить
+        </button>
+        <button id="btnStop" class="btn btn-danger btn-lg hidden">
+          ⏹ Безопасно остановить (сохранить чекпоинт)
+        </button>
+        <button id="btnPlayer" class="btn btn-accent hidden">
+          🧠 Открыть 3D-плеер мозга
+        </button>
+        <button id="btnOpenOut" class="btn btn-ghost">
+          📂 Открыть папку результатов
+        </button>
+      </div>
+
+      <!-- SIMPLE PRESET SELECTOR -->
+      <div class="presets-section">
+        <div class="section-mini-title">Режим работы ноутбука (выберите одним кликом):</div>
+        <div class="presets-grid">
+          <button class="preset-card" data-preset="balanced" type="button">
+            <div class="preset-title">⚡ Рекомендуемый</div>
+            <div class="preset-desc">Быстрый (<code>batch_fused</code>, 16 потоков, батч 4) + авто-охлаждение 3 мин каждые 4 пациента, чекпоинт каждые 2 мин.</div>
+          </button>
+          <button class="preset-card" data-preset="gentle" type="button">
+            <div class="preset-title">❄ Щадящий (тише и холоднее)</div>
+            <div class="preset-desc">8 потоков, по 1 пациенту (<code>sequential</code>, 4 ГБ ОЗУ) + авто-охлаждение 3 мин каждые 2 пациента.</div>
+          </button>
+          <button class="preset-card" data-preset="max_speed" type="button">
+            <div class="preset-title">🚀 Максимальная скорость</div>
+            <div class="preset-desc">16 потоков, <code>batch_fused</code> батч 4, без автоматических пауз охлаждения (ручная пауза всегда доступна).</div>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- SETTINGS & PATHS (COLLAPSIBLE) -->
+    <details class="card" id="settingsPanel">
+      <summary class="card-summary">
+        <span>⚙ Настройки расчёта и пути к файлам</span>
+        <span id="pathsStatusBadge" class="badge">Проверка путей...</span>
+      </summary>
+      <div class="card-body">
+        <div class="form-grid">
+          <label class="field span-2">
+            <span>Файл когорты (<code>manifest.json</code>) <em id="chkManifest" class="chk"></em></span>
+            <input id="cfgManifest" type="text" placeholder="D:\...\manifest.json" />
+          </label>
+          <label class="field span-2">
+            <span>Файл графа FlyWire (<code>graph.bin</code>) <em id="chkGraph" class="chk"></em></span>
+            <input id="cfgGraph" type="text" placeholder="C:\...\graph.bin" />
+          </label>
+          <label class="field">
+            <span>Папка результатов (<code>out_dir</code>)</span>
+            <input id="cfgOutDir" type="text" placeholder="D:\...\results_60s" />
+          </label>
+          <label class="field">
+            <span>Временные файлы (<code>TEMP/TMP</code>, лучше на диске D:)</span>
+            <input id="cfgTempDir" type="text" placeholder="D:\...\tmp" />
+          </label>
+          <label class="field">
+            <span>Координаты 3D-плеера (<code>chaconne-coordinates.csv</code>) <em id="chkCoords" class="chk"></em></span>
+            <input id="cfgCoords" type="text" />
+          </label>
+          <label class="field">
+            <span>Папка анализа групп (<code>analysis_dir</code>)</span>
+            <input id="cfgAnalysisDir" type="text" />
+          </label>
+        </div>
+
+        <hr class="sep" />
+
+        <div class="form-grid cols-4">
+          <label class="field">
+            <span>Режим ядра</span>
+            <select id="cfgMode">
+              <option value="batch_fused">batch_fused (общий обход рёбер)</option>
+              <option value="sequential">sequential (по 1 пациенту)</option>
+              <option value="parallel_shared">parallel_shared (параллельно)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Потоки CPU</span>
+            <input id="cfgThreads" type="number" min="1" max="64" />
+          </label>
+          <label class="field">
+            <span>Размер батча (<code>batch_size</code>)</span>
+            <input id="cfgBatchSize" type="number" min="1" max="32" />
+          </label>
+          <label class="field">
+            <span>Fusion K (<code>fuse_k</code>)</span>
+            <select id="cfgFuseK">
+              <option value="1">1</option>
+              <option value="2">2 (рекомендуется)</option>
+              <option value="4">4</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Волна JVM (<code>wave_size</code>)</span>
+            <input id="cfgWaveSize" type="number" min="0" max="200" />
+          </label>
+          <label class="field">
+            <span>Лимит памяти Java (<code>-Xmx</code>)</span>
+            <input id="cfgXmx" type="text" placeholder="6g" />
+          </label>
+          <label class="field">
+            <span>Чекпоинт каждые (сек)</span>
+            <input id="cfgCkptSec" type="number" min="0" max="3600" />
+          </label>
+          <label class="field">
+            <span>Прогресс каждые (сек)</span>
+            <input id="cfgProgSec" type="number" min="1" max="300" />
+          </label>
+          <label class="field">
+            <span>Охлаждение каждые N пациентов (0 = выкл)</span>
+            <input id="cfgCoolPats" type="number" min="0" max="100" />
+          </label>
+          <label class="field">
+            <span>Охлаждение каждые M минут (0 = выкл)</span>
+            <input id="cfgCoolMins" type="number" min="0" max="600" />
+          </label>
+          <label class="field">
+            <span>Длительность охлаждения (сек)</span>
+            <input id="cfgCoolSec" type="number" min="0" max="3600" />
+          </label>
+          <label class="field">
+            <span>Ограничить число пациентов (0 = все)</span>
+            <input id="cfgLimit" type="number" min="0" max="500" />
+          </label>
+        </div>
+
+        <div class="checks-row">
+          <label class="check-item"><input id="cfgCollectMetrics" type="checkbox" /> Расширенные метрики (<code>first_ms</code>, эпизоды, длительность, <code>max_amp</code>)</label>
+          <label class="check-item"><input id="cfgSaveCandIds" type="checkbox" /> Сохранять ID кандидатов (<code>potential_candidate_flywire_ids</code>)</label>
+          <label class="check-item"><input id="cfgLiveViz" type="checkbox" /> Включить живой 3D-плеер мозга (порт <input id="cfgLivePort" type="number" class="inline-num" min="1024" max="65535" />)</label>
+          <label class="check-item"><input id="cfgAllowMissing" type="checkbox" /> Засчитывать перенесённые карты без расширенных метрик при авто-резюме</label>
+        </div>
+
+        <div class="settings-actions">
+          <button id="btnSaveConfig" class="btn btn-primary" type="button">💾 Сохранить настройки</button>
+          <span id="saveHint" class="muted"></span>
+        </div>
+
+        <details class="ps-preview-details">
+          <summary>Показать эквивалентную команду PowerShell (для справки)</summary>
+          <div class="ps-preview-wrap">
+            <pre id="psPreview"></pre>
+            <button id="btnCopyPs" class="btn btn-sm btn-ghost" type="button">📋 Скопировать</button>
+          </div>
+        </details>
+      </div>
+    </details>
+
+    <!-- IMPORT EXISTING RESULTS (e.g. live_demo) -->
+    <details class="card" id="importPanel">
+      <summary class="card-summary">
+        <span>📦 Проверка и перенос готовых результатов из другой папки (например, <code>live_demo</code>)</span>
+        <span id="importBadge" class="badge">Не проверялось</span>
+      </summary>
+      <div class="card-body">
+        <p class="muted">
+          Инструмент проверяет заголовок <code>RINGSEGR</code>, окно ЭЭГ, параметры модели и криптографический <code>drive_sha256</code> по исходному файлу записи.
+        </p>
+        <div class="inline-form">
+          <input id="cfgImportSrc" type="text" placeholder="D:\...\live_demo" />
+          <button id="btnImportAudit" class="btn btn-primary" type="button">🔍 Проверить совместимость</button>
+        </div>
+        <div id="importResultBox" class="hidden">
+          <div id="importTableWrap"></div>
+          <div class="import-actions">
+            <button id="btnImportStrict" class="btn btn-primary" type="button">Перенести только полные (FULL_MATCH)</button>
+            <button id="btnImportMapsOnly" class="btn btn-warn" type="button">Перенести карты отклика (без расширенных метрик)</button>
+          </div>
+        </div>
+      </div>
+    </details>
+
+    <!-- GROUP STATISTICAL ANALYSIS -->
+    <details class="card" id="analysisPanel">
+      <summary class="card-summary">
+        <span>📊 Статистический анализ групп (Wildtype vs Heterozygous)</span>
+        <span id="analysisBadge" class="badge">Ожидание</span>
+      </summary>
+      <div class="card-body">
+        <p class="muted">
+          Запускает <code>analyze_groups.py</code> (точный критерий Фишера, доверительные интервалы, поправка FDR Бенджамини–Хохберга, аудит ЭЭГ/ЭОГ конфаундеров) по всем готовым пациентам в папке результатов.
+        </p>
+        <div class="actions-row">
+          <button id="btnAnalyze" class="btn btn-primary" type="button">📊 Запустить анализ групп</button>
+          <button id="btnOpenAnalysis" class="btn btn-ghost" type="button">📂 Открыть папку анализа</button>
+        </div>
+        <div id="analysisResultBox" class="hidden"></div>
+      </div>
+    </details>
+
+    <!-- PATIENTS TABLE -->
+    <section class="card">
+      <div class="table-toolbar">
+        <h3>Список пациентов когорты</h3>
+        <div class="filter-group">
+          <button class="chip active" data-filter="all" type="button">Все</button>
+          <button class="chip" data-filter="done" type="button">Готовы</button>
+          <button class="chip" data-filter="checkpoint" type="button">Чекпоинт</button>
+          <button class="chip" data-filter="pending" type="button">В очереди</button>
+          <button class="chip" data-filter="Wildtype" type="button">Wildtype</button>
+          <button class="chip" data-filter="Heterozygous" type="button">Heterozygous</button>
+          <input id="patientSearch" type="search" placeholder="Поиск по ID..." />
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>ID пациента</th>
+              <th>Группа</th>
+              <th>Статус</th>
+              <th>Откликов</th>
+              <th>Кандидатов</th>
+              <th>Время расчёта</th>
+            </tr>
+          </thead>
+          <tbody id="patientsBody">
+            <tr><td colspan="7" class="muted center">Загрузка списка пациентов...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- LIVE CONSOLE LOG -->
+    <section class="card">
+      <div class="table-toolbar">
+        <h3>Журнал работы (живой вывод процесса)</h3>
+        <div class="log-controls">
+          <label class="check-item"><input id="chkAutoScroll" type="checkbox" checked /> Автопрокрутка</label>
+          <button id="btnCopyLog" class="btn btn-sm btn-ghost" type="button">📋 Копировать</button>
+          <button id="btnClearLog" class="btn btn-sm btn-ghost" type="button">Очистить экран</button>
+        </div>
+      </div>
+      <pre id="logView" class="log-view"></pre>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

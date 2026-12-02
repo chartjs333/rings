@@ -31,6 +31,7 @@ High-throughput Java CPU engine for simultaneous multi-patient 28-channel EEG pr
 
 - **`audit_cohort.py`**: Generic EEGLAB cohort integrity audit, table cross-check, and group-blind uniform continuous-window manifest builder.
 - **`run_multi.py`**: Streams prepared 28-channel 1000 Hz EEG windows directly into Java over stdin (`RINGSMDV` binary protocol, zero intermediate float64 files on disk) with immediate save, periodic checkpointing, live progress, safe pause, thermal cooldown, and automatic resume.
+- **`web_ui.py` + `web/` + `start_web_ui.ps1`**: Localhost-only (`127.0.0.1`) browser Control Panel with zero extra dependencies — lets non-programmers pick laptop-cooling presets, start/resume, pause at `0% CPU`, safely stop with checkpoint flush, monitor live progress and per-patient status, audit/import prior results (`import_results.py`), launch the 3D live player, and run group analysis (`analyze_groups.py`) without typing PowerShell commands.
 - **`import_results.py`**: Cryptographically verifies (`RINGSEGR` header, window, threshold, `drive_sha256`, extended metrics) and optionally imports completed patient outputs from another results directory.
 - **`benchmark_multi.py`**: Benchmarks `sequential`, `parallel_shared`, and `batch_fused` across batch sizes `1..93`, thread counts `4, 8, 16`, fusion widths, metric overhead, and live-viz overhead.
 - **`verify_real.py`**: Verifies 0 response-flag differences and 0 bitwise phase/amplitude hash differences against `eeg2_java/RingsCpu` (`eeg-cpu-opt`) plus patient independence.
