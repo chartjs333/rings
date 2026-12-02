@@ -1,14 +1,18 @@
+import java.io.IOException;
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.concurrent.Callable;
+import java.util.Locale;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.Phaser;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -58,14 +62,291 @@ public final class MultiPatientEngine {
             boolean exportCheckpoints,
             int stopAfterSteps,     // <= 0 means run full job.steps
             LiveVizHub liveViz,
-            ChannelStepHashObserver hashObserver
-    ) {}
+            ChannelStepHashObserver hashObserver,
+            RuntimeControls controls
+    ) {
+        public RunConfig(String mode, int threads, int batchSize, int fuseK,
+                         boolean collectMetrics, boolean exportCheckpoints, int stopAfterSteps,
+                         LiveVizHub liveViz, ChannelStepHashObserver hashObserver) {
+            this(mode, threads, batchSize, fuseK, collectMetrics, exportCheckpoints,
+                    stopAfterSteps, liveViz, hashObserver, null);
+        }
+    }
 
     /** Optional per-(patient, channel, step) bitwise verifier matching eeg-cpu-opt hashes. */
     @FunctionalInterface
     public interface ChannelStepHashObserver {
         void onChannelStep(int patientIndex, int step, int origChannel,
                            long outHash, long phaseHash, double sum, double max, int nnz);
+    }
+
+    /** Invoked the instant an individual patient finishes all 28 channels (for immediate atomic save). */
+    @FunctionalInterface
+    public interface PatientCompletionListener {
+        void onPatientComplete(PatientOutcome outcome) throws IOException;
+    }
+
+    /** Invoked when a periodic, pause, cooldown, or interrupt checkpoint is captured. */
+    @FunctionalInterface
+    public interface CheckpointListener {
+        void onCheckpoint(CheckpointIO.PatientCheckpoint checkpoint, String reason) throws IOException;
+    }
+
+    /** Live terminal progress snapshot emitted periodically during active computation. */
+    public record ProgressSnapshot(
+            String label,
+            int activePatients,
+            int totalPatientsInGroup,
+            int cohortDone,
+            int cohortTotal,
+            int minMs,
+            double avgMs,
+            int maxMs,
+            int totalMs,
+            int activeChannels,
+            int totalChannels,
+            double elapsedSec,
+            double speedPatSecPerSec,
+            double etaSec,
+            double usedHeapMb
+    ) {}
+
+    @FunctionalInterface
+    public interface ProgressListener {
+        void onProgress(ProgressSnapshot snapshot);
+    }
+
+    @FunctionalInterface
+    public interface StatusListener {
+        void onStatus(String message);
+    }
+
+    /**
+     * Thread-safe runtime controls for immediate per-patient persistence, periodic checkpointing,
+     * live progress display, safe pause (wait or exit), Ctrl+C handling, and thermal cooldown.
+     */
+    public static final class RuntimeControls {
+        private static final long POLL_INTERVAL_NS = 200_000_000L; // 200 ms
+
+        public final AtomicBoolean stopRequested;
+        public final Path pauseFile;
+        public final Path stopFile;
+        public final String pauseMode; // "wait" or "exit"
+        public final long checkpointEveryNs;
+        public final long progressEveryNs;
+        public final int cooldownEveryPatients;
+        public final long cooldownEveryNs;
+        public final int cooldownSeconds;
+        public final int cohortDoneBase;
+        public final int cohortTotal;
+        public final PatientCompletionListener completionListener;
+        public final CheckpointListener checkpointListener;
+        public final ProgressListener progressListener;
+        public final StatusListener statusListener;
+
+        public final AtomicInteger sessionCompleted = new AtomicInteger(0);
+        public final AtomicBoolean paused = new AtomicBoolean(false);
+        private final AtomicLong lastPollNs = new AtomicLong(0L);
+        private volatile boolean cachedPauseExists = false;
+        private volatile boolean cachedStopExists = false;
+        private final Object ioLock = new Object();
+        private final Object pauseBannerLock = new Object();
+        private int parkedThreads = 0;
+
+        public RuntimeControls(
+                AtomicBoolean stopRequested,
+                Path pauseFile,
+                Path stopFile,
+                String pauseMode,
+                long checkpointEverySec,
+                long progressEverySec,
+                int cooldownEveryPatients,
+                int cooldownEveryMinutes,
+                int cooldownSeconds,
+                int cohortDoneBase,
+                int cohortTotal,
+                PatientCompletionListener completionListener,
+                CheckpointListener checkpointListener,
+                ProgressListener progressListener,
+                StatusListener statusListener
+        ) {
+            this.stopRequested = stopRequested != null ? stopRequested : new AtomicBoolean(false);
+            this.pauseFile = pauseFile;
+            this.stopFile = stopFile;
+            this.pauseMode = "exit".equalsIgnoreCase(pauseMode) ? "exit" : "wait";
+            this.checkpointEveryNs = Math.max(0L, checkpointEverySec) * 1_000_000_000L;
+            this.progressEveryNs = Math.max(0L, progressEverySec) * 1_000_000_000L;
+            this.cooldownEveryPatients = Math.max(0, cooldownEveryPatients);
+            this.cooldownEveryNs = Math.max(0L, cooldownEveryMinutes) * 60_000_000_000L;
+            this.cooldownSeconds = Math.max(0, cooldownSeconds);
+            this.cohortDoneBase = Math.max(0, cohortDoneBase);
+            this.cohortTotal = Math.max(0, cohortTotal);
+            this.completionListener = completionListener;
+            this.checkpointListener = checkpointListener;
+            this.progressListener = progressListener;
+            this.statusListener = statusListener;
+        }
+
+        public boolean needsCheckpointBuilders() {
+            return checkpointListener != null;
+        }
+
+        private void maybePollFiles(long now) {
+            if (pauseFile == null && stopFile == null) return;
+            long prev = lastPollNs.get();
+            if (now - prev >= POLL_INTERVAL_NS && lastPollNs.compareAndSet(prev, now)) {
+                cachedPauseExists = (pauseFile != null && Files.exists(pauseFile));
+                if (stopFile != null && Files.exists(stopFile)) {
+                    cachedStopExists = true;
+                    stopRequested.set(true);
+                }
+            }
+        }
+
+        public boolean isStopRequested(long now) {
+            if (stopRequested.get()) return true;
+            maybePollFiles(now);
+            return stopRequested.get() || cachedStopExists;
+        }
+
+        public boolean isPauseFilePresent(long now) {
+            if (pauseFile == null) return false;
+            maybePollFiles(now);
+            return cachedPauseExists;
+        }
+
+        public boolean isStopOrExitPause(long now) {
+            return isStopRequested(now) || ("exit".equals(pauseMode) && isPauseFilePresent(now));
+        }
+
+        public boolean isAnyInterrupt(long now) {
+            return isStopRequested(now) || isPauseFilePresent(now);
+        }
+
+        public void notifyPatientComplete(PatientOutcome outcome) {
+            if (completionListener == null) return;
+            synchronized (ioLock) {
+                try {
+                    completionListener.onPatientComplete(outcome);
+                } catch (IOException ioe) {
+                    throw new RuntimeException("Failed to immediately save completed patient " + outcome.patientId(), ioe);
+                }
+            }
+        }
+
+        public void notifyCheckpoint(CheckpointIO.PatientCheckpoint ck, String reason) {
+            if (checkpointListener == null || ck == null) return;
+            synchronized (ioLock) {
+                try {
+                    checkpointListener.onCheckpoint(ck, reason);
+                } catch (IOException ioe) {
+                    throw new RuntimeException("Failed to write checkpoint for " + ck.patientId, ioe);
+                }
+            }
+        }
+
+        public void emitProgress(ProgressSnapshot snap) {
+            if (progressListener == null) return;
+            synchronized (ioLock) {
+                progressListener.onProgress(snap);
+            }
+        }
+
+        public void emitStatus(String msg) {
+            if (statusListener == null) return;
+            synchronized (ioLock) {
+                statusListener.onStatus(msg);
+            }
+        }
+
+        /**
+         * Parks at 0% CPU while {@code pauseFile} exists in {@code wait} mode.
+         * Returns {@code true} if resumed cleanly, or {@code false} if a stop signal arrived while paused.
+         */
+        public boolean waitWhilePaused(String contextLabel) {
+            long t0 = System.nanoTime();
+            boolean printed;
+            synchronized (pauseBannerLock) {
+                printed = (parkedThreads == 0);
+                parkedThreads++;
+            }
+            if (printed) {
+                emitStatus(String.format(Locale.ROOT,
+                        "[PAUSED] Pause file detected (%s) during %s - checkpoint saved, CPU parked at 0%%. "
+                                + "Delete the PAUSE file to resume, or press Ctrl+C to exit safely.",
+                        pauseFile, contextLabel));
+            }
+            try {
+                while (true) {
+                    if (stopRequested.get() || (stopFile != null && Files.exists(stopFile))) {
+                        stopRequested.set(true);
+                        paused.set(true);
+                        return false;
+                    }
+                    if (pauseFile == null || !Files.exists(pauseFile)) {
+                        cachedPauseExists = false;
+                        lastPollNs.set(System.nanoTime());
+                        break;
+                    }
+                    try {
+                        Thread.sleep(500L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        stopRequested.set(true);
+                        paused.set(true);
+                        return false;
+                    }
+                }
+            } finally {
+                boolean last;
+                synchronized (pauseBannerLock) {
+                    parkedThreads--;
+                    last = (parkedThreads == 0);
+                }
+                if (last && !stopRequested.get()) {
+                    double waitedSec = (System.nanoTime() - t0) * 1e-9;
+                    emitStatus(String.format(Locale.ROOT,
+                            "[RESUMED] Pause file removed after %.1fs - resuming computation in RAM.", waitedSec));
+                }
+            }
+            return true;
+        }
+
+        /**
+         * Thermal cooldown sleep at 0% CPU, checking for stop requests every 500 ms.
+         * Returns {@code true} if cooldown finished normally, {@code false} if interrupted by stop request.
+         */
+        public boolean cooldownSleep(int seconds, String reasonLabel) {
+            if (seconds <= 0) return true;
+            emitStatus(String.format(Locale.ROOT,
+                    "[COOLDOWN] %s - parking CPU at 0%% for %ds...", reasonLabel, seconds));
+            long endNs = System.nanoTime() + seconds * 1_000_000_000L;
+            long lastLogNs = System.nanoTime();
+            while (true) {
+                long now = System.nanoTime();
+                if (isStopRequested(now)) {
+                    paused.set(true);
+                    return false;
+                }
+                long remNs = endNs - now;
+                if (remNs <= 0L) break;
+                if (now - lastLogNs >= 30_000_000_000L) {
+                    emitStatus(String.format(Locale.ROOT,
+                            "[COOLDOWN] Remaining: %ds (0%% CPU)...", (remNs + 999_999_999L) / 1_000_000_000L));
+                    lastLogNs = now;
+                }
+                try {
+                    Thread.sleep(Math.min(500L, Math.max(50L, remNs / 1_000_000L)));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    stopRequested.set(true);
+                    paused.set(true);
+                    return false;
+                }
+            }
+            emitStatus("[COOLDOWN] Cooldown complete - resuming computation.");
+            return true;
+        }
     }
 
     public record PatientOutcome(
@@ -112,7 +393,11 @@ public final class MultiPatientEngine {
             double gcTimeSecondsDelta
     ) {}
 
-    public record BatchResult(PatientOutcome[] outcomes, EngineTelemetry telemetry) {}
+    public record BatchResult(PatientOutcome[] outcomes, EngineTelemetry telemetry, boolean paused) {
+        public BatchResult(PatientOutcome[] outcomes, EngineTelemetry telemetry) {
+            this(outcomes, telemetry, false);
+        }
+    }
 
     private final SharedFlyWireGraph graph;
     private final MultiKernel kernel;
@@ -164,6 +449,11 @@ public final class MultiPatientEngine {
         return (System.nanoTime() - t0) * 1e-9;
     }
 
+    @FunctionalInterface
+    private interface LocalPatientDoneCallback {
+        void onLocalDone(int localIdx, CheckpointIO.PatientCheckpoint finalCkpt, double computeSec);
+    }
+
     /** Executes all jobs according to {@code config} on the shared immutable FlyWire graph. */
     public BatchResult runBatch(PatientJob[] jobs, RunConfig config) {
         long gcCount0 = readGcCount();
@@ -175,6 +465,7 @@ public final class MultiPatientEngine {
         int batchSize = Math.max(1, Math.min(config.batchSize(), Math.max(1, nPatients)));
         String mode = config.mode();
         int fuseK = Math.max(1, config.fuseK());
+        RuntimeControls ctrl = config.controls();
 
         // 1. Strict individual IEEE-754 upper-bound verification per patient and per channel
         long boundT0 = System.nanoTime();
@@ -189,45 +480,108 @@ public final class MultiPatientEngine {
                     job.patientIndex(), job.patientId(), job.group(),
                     graph, pb, job.threshold(), job.minimum(), job.warmup(), config.collectMetrics());
             if (job.initialCheckpoint() != null) {
-                restoreScorerFromCheckpoint(scorers[i], job.initialCheckpoint());
+                restoreScorerFromCheckpoint(job, scorers[i], job.initialCheckpoint());
             }
             boundSecs[i] = (System.nanoTime() - bt0) * 1e-9;
         }
         double totalBoundSec = (System.nanoTime() - boundT0) * 1e-9;
 
-        // 2. Execute simulation using selected strategy
+        // 2. Execute simulation using selected strategy with immediate per-patient save on completion
         long simT0 = System.nanoTime();
         TelemetryAccum acc = new TelemetryAccum();
-        CheckpointIO.PatientCheckpoint[] finalCkpts = new CheckpointIO.PatientCheckpoint[nPatients];
-        double[] patComputeSecs = new double[nPatients];
+        PatientOutcome[] outcomes = new PatientOutcome[nPatients];
+        AtomicBoolean batchPaused = new AtomicBoolean(false);
+
+        final java.util.function.BiConsumer<Integer, PatientOutcome> recordAndNotify = (idx, oc) -> {
+            outcomes[idx] = oc;
+            if (config.liveViz() != null) config.liveViz().markPatientDone(jobs[idx].patientIndex());
+            if (ctrl != null) {
+                ctrl.sessionCompleted.incrementAndGet();
+                ctrl.notifyPatientComplete(oc);
+            }
+        };
 
         if (!graph.tiledMode) {
-            runFallbackAll(jobs, scorers, config, finalCkpts, patComputeSecs, acc);
+            boolean paused = runFallbackAll(jobs, scorers, boundSecs, config, acc, recordAndNotify);
+            if (paused) batchPaused.set(true);
         } else if ("sequential".equals(mode)) {
+            int doneSinceCool = 0;
             for (int i = 0; i < nPatients; i++) {
-                long pt0 = System.nanoTime();
+                if (ctrl != null) {
+                    long now = System.nanoTime();
+                    if (ctrl.isStopOrExitPause(now)) {
+                        ctrl.paused.set(true);
+                        batchPaused.set(true);
+                        break;
+                    }
+                    if (ctrl.isPauseFilePresent(now) && !ctrl.waitWhilePaused("before " + jobs[i].patientId())) {
+                        batchPaused.set(true);
+                        break;
+                    }
+                }
+                final int idx = i;
+                emitGroupStart(ctrl, jobs, scorers, i, i + 1, threads, mode);
                 PatientJob[] single = {jobs[i]};
                 PatientScorer[] singleSc = {scorers[i]};
-                CheckpointIO.PatientCheckpoint[] ck = runSlabGroup(single, singleSc, threads, 1, config, acc);
-                if (ck != null) finalCkpts[i] = ck[0];
-                patComputeSecs[i] = (System.nanoTime() - pt0) * 1e-9;
-                if (config.liveViz() != null) config.liveViz().markPatientDone(jobs[i].patientIndex());
+                boolean grpPaused = runSlabGroup(single, singleSc, threads, 1, config, acc,
+                        (lp, ck, sec) -> recordAndNotify.accept(idx, buildOutcome(jobs[idx], scorers[idx], ck, sec, boundSecs[idx])));
+                if (grpPaused) {
+                    batchPaused.set(true);
+                    break;
+                }
+                doneSinceCool++;
+                if (ctrl != null && ctrl.cooldownEveryPatients > 0 && ctrl.cooldownSeconds > 0
+                        && doneSinceCool >= ctrl.cooldownEveryPatients && i + 1 < nPatients) {
+                    doneSinceCool = 0;
+                    if (!ctrl.cooldownSleep(ctrl.cooldownSeconds,
+                            "Completed " + ctrl.cooldownEveryPatients + " patient(s)")) {
+                        batchPaused.set(true);
+                        break;
+                    }
+                }
             }
         } else if ("parallel_shared".equals(mode)) {
-            runParallelShared(jobs, scorers, threads, batchSize, config, finalCkpts, patComputeSecs, acc);
+            boolean paused = runParallelShared(jobs, scorers, boundSecs, threads, batchSize, config, acc, recordAndNotify);
+            if (paused) batchPaused.set(true);
         } else if ("batch_fused".equals(mode)) {
+            int doneSinceCool = 0;
             for (int start = 0; start < nPatients; start += batchSize) {
+                if (ctrl != null) {
+                    long now = System.nanoTime();
+                    if (ctrl.isStopOrExitPause(now)) {
+                        ctrl.paused.set(true);
+                        batchPaused.set(true);
+                        break;
+                    }
+                    if (ctrl.isPauseFilePresent(now) && !ctrl.waitWhilePaused("before batch " + jobs[start].patientId())) {
+                        batchPaused.set(true);
+                        break;
+                    }
+                }
                 int end = Math.min(nPatients, start + batchSize);
-                int len = end - start;
-                long waveT0 = System.nanoTime();
+                final int fStart = start;
+                emitGroupStart(ctrl, jobs, scorers, start, end, threads, mode);
                 PatientJob[] waveJobs = Arrays.copyOfRange(jobs, start, end);
                 PatientScorer[] waveSc = Arrays.copyOfRange(scorers, start, end);
-                CheckpointIO.PatientCheckpoint[] ck = runSlabGroup(waveJobs, waveSc, threads, fuseK, config, acc);
-                double waveSec = (System.nanoTime() - waveT0) * 1e-9;
-                for (int k = 0; k < len; k++) {
-                    if (ck != null) finalCkpts[start + k] = ck[k];
-                    patComputeSecs[start + k] = waveSec / len;
-                    if (config.liveViz() != null) config.liveViz().markPatientDone(jobs[start + k].patientIndex());
+                boolean grpPaused = runSlabGroup(waveJobs, waveSc, threads, fuseK, config, acc,
+                        (lp, ck, sec) -> {
+                            int gIdx = fStart + lp;
+                            recordAndNotify.accept(gIdx, buildOutcome(jobs[gIdx], scorers[gIdx], ck, sec, boundSecs[gIdx]));
+                        });
+                if (grpPaused) {
+                    batchPaused.set(true);
+                    break;
+                }
+                doneSinceCool += (end - start);
+                if (ctrl != null && ctrl.cooldownEveryPatients > 0 && ctrl.cooldownSeconds > 0
+                        && doneSinceCool >= ctrl.cooldownEveryPatients && end < nPatients) {
+                    int coolBatch = doneSinceCool;
+                    doneSinceCool = 0;
+                    if (!ctrl.cooldownSleep(ctrl.cooldownSeconds,
+                            "Completed " + coolBatch + " wave patient(s)")) {
+                        batchPaused.set(true);
+                        break;
+                    }
                 }
             }
         } else {
@@ -236,17 +590,16 @@ public final class MultiPatientEngine {
 
         double simSec = (System.nanoTime() - simT0) * 1e-9;
 
-        PatientOutcome[] outcomes = new PatientOutcome[nPatients];
         long totalPatMs = 0L;
+        int completedCount = 0;
         for (int i = 0; i < nPatients; i++) {
-            PatientJob job = jobs[i];
-            int startStep = job.initialCheckpoint() != null ? job.initialCheckpoint().completedSteps : 0;
-            int targetStep = (config.stopAfterSteps() > 0) ? Math.min(job.steps(), config.stopAfterSteps()) : job.steps();
-            totalPatMs += Math.max(0, targetStep - startStep);
-            outcomes[i] = new PatientOutcome(
-                    job.patientIndex(), job.patientId(), job.group(),
-                    scorers[i], scorers[i].buildQualifiedFlags(),
-                    finalCkpts[i], patComputeSecs[i], boundSecs[i]);
+            if (outcomes[i] != null) {
+                completedCount++;
+                PatientJob job = jobs[i];
+                double avgStart = job.initialCheckpoint() != null ? job.initialCheckpoint().averageCompletedSteps() : 0.0;
+                int targetStep = (config.stopAfterSteps() > 0) ? Math.min(job.steps(), config.stopAfterSteps()) : job.steps();
+                totalPatMs += Math.max(0L, Math.round(targetStep - avgStart));
+            }
         }
 
         double totalWallSec = (System.nanoTime() - wallT0) * 1e-9;
@@ -260,7 +613,7 @@ public final class MultiPatientEngine {
         double gcTimeDelta = (readGcTimeMs() - gcTimeMs0) * 1e-3;
 
         EngineTelemetry tel = new EngineTelemetry(
-                mode, kernel.name(), threads, batchSize, fuseK, nPatients,
+                mode, kernel.name(), threads, batchSize, fuseK, completedCount,
                 totalPatMs, patEegSec, simSec, totalWallSec, throughput,
                 graph.graphLoadSeconds, graph.graphPrepareSeconds, totalBoundSec,
                 acc.pushNs.get() * 1e-9, acc.nodeNs.get() * 1e-9, acc.barrierNs.get() * 1e-9,
@@ -268,7 +621,47 @@ public final class MultiPatientEngine {
                 acc.denseSteps.get(), acc.sparseSteps.get(), acc.skippedSteps.get(), acc.deadChannelSteps.get(),
                 acc.hotRebuilds.get(), acc.hotHits.get(), acc.hotMisses.get(), acc.laneUpdates.get(),
                 usedMb, maxMb, gcCountDelta, gcTimeDelta);
-        return new BatchResult(outcomes, tel);
+        return new BatchResult(outcomes, tel, batchPaused.get() || (ctrl != null && ctrl.paused.get()));
+    }
+
+    private PatientOutcome buildOutcome(PatientJob job, PatientScorer scorer,
+                                        CheckpointIO.PatientCheckpoint ckpt,
+                                        double computeSec, double boundSec) {
+        return new PatientOutcome(
+                job.patientIndex(), job.patientId(), job.group(),
+                scorer, scorer.buildQualifiedFlags(), ckpt, computeSec, boundSec);
+    }
+
+    private void emitGroupStart(RuntimeControls ctrl, PatientJob[] jobs, PatientScorer[] scorers,
+                                int start, int end, int threads, String mode) {
+        if (ctrl == null) return;
+        int len = end - start;
+        int doneNow = ctrl.cohortDoneBase + ctrl.sessionCompleted.get();
+        int tot = ctrl.cohortTotal > 0 ? ctrl.cohortTotal : jobs.length;
+        if (len == 1) {
+            PatientJob j = jobs[start];
+            CheckpointIO.PatientCheckpoint ck = j.initialCheckpoint();
+            String resInfo = ck != null
+                    ? String.format(Locale.ROOT, " (RESUMING from min=%d/avg=%.0f/max=%d ms)",
+                    ck.completedSteps, ck.averageCompletedSteps(), ck.maxCompletedSteps())
+                    : "";
+            ctrl.emitStatus(String.format(Locale.ROOT,
+                    "[START %d/%d] %s (%s) steps=%d%s | candidates=%d | mode=%s threads=%d",
+                    doneNow + 1, tot, j.patientId(), j.group(), j.steps(), resInfo,
+                    scorers[start].bounds.unionCandidateCount(), mode, threads));
+        } else {
+            StringBuilder ids = new StringBuilder();
+            int resumedCnt = 0;
+            for (int i = start; i < end; i++) {
+                if (i > start) ids.append(',');
+                ids.append(jobs[i].patientId());
+                if (jobs[i].initialCheckpoint() != null) resumedCnt++;
+            }
+            ctrl.emitStatus(String.format(Locale.ROOT,
+                    "[START %d..%d/%d] batch=%d [%s]%s | mode=%s threads=%d",
+                    doneNow + 1, Math.min(tot, doneNow + len), tot, len, ids,
+                    resumedCnt > 0 ? (" (resumed=" + resumedCnt + ")") : "", mode, threads));
+        }
     }
 
     private void validateJob(PatientJob job) {
@@ -284,12 +677,11 @@ public final class MultiPatientEngine {
         }
     }
 
-    private void restoreScorerFromCheckpoint(PatientScorer sc, CheckpointIO.PatientCheckpoint ck) {
-        if (ck.nodes != graph.nodes) {
-            throw new IllegalArgumentException("Checkpoint node count mismatch");
-        }
-        if (ck.collectMetrics != sc.collectMetrics) {
-            throw new IllegalArgumentException("Checkpoint collectMetrics mismatch");
+    private void restoreScorerFromCheckpoint(PatientJob job, PatientScorer sc, CheckpointIO.PatientCheckpoint ck) {
+        if (!CheckpointIO.isCompatible(ck, graph.nodes, job.patientId(), job.driveSha256(),
+                job.steps(), job.warmup(), job.threshold(), job.minimum(), sc.collectMetrics)) {
+            throw new IllegalArgumentException("Incompatible checkpoint for patient " + job.patientId()
+                    + " (nodes/driveSha/steps/warmup/threshold/minimum/collectMetrics mismatch)");
         }
         // Map checkpoint candidate indices via canonical origNode -> current permToCand
         for (int oldCi = 0; oldCi < ck.numCandidates; oldCi++) {
@@ -314,27 +706,34 @@ public final class MultiPatientEngine {
     // APPROACH 2: PARALLEL INDEPENDENT PATIENTS SHARING ONE IMMUTABLE GRAPH
     // =========================================================================
 
-    private void runParallelShared(PatientJob[] jobs, PatientScorer[] scorers, int threads, int batchSize,
-                                   RunConfig config, CheckpointIO.PatientCheckpoint[] finalCkpts,
-                                   double[] patComputeSecs, TelemetryAccum acc) {
+    private boolean runParallelShared(PatientJob[] jobs, PatientScorer[] scorers, double[] boundSecs,
+                                      int threads, int batchSize, RunConfig config, TelemetryAccum acc,
+                                      java.util.function.BiConsumer<Integer, PatientOutcome> recordAndNotify) {
         int n = jobs.length;
+        RuntimeControls ctrl = config.controls();
         int concurrency = Math.min(batchSize, Math.min(n, threads));
         if (concurrency <= 1) {
             for (int i = 0; i < n; i++) {
-                long pt0 = System.nanoTime();
-                CheckpointIO.PatientCheckpoint[] ck = runSlabGroup(
-                        new PatientJob[]{jobs[i]}, new PatientScorer[]{scorers[i]}, threads, 1, config, acc);
-                if (ck != null) finalCkpts[i] = ck[0];
-                patComputeSecs[i] = (System.nanoTime() - pt0) * 1e-9;
-                if (config.liveViz() != null) config.liveViz().markPatientDone(jobs[i].patientIndex());
+                if (ctrl != null) {
+                    long now = System.nanoTime();
+                    if (ctrl.isStopOrExitPause(now)) { ctrl.paused.set(true); return true; }
+                    if (ctrl.isPauseFilePresent(now) && !ctrl.waitWhilePaused("before " + jobs[i].patientId())) return true;
+                }
+                final int idx = i;
+                emitGroupStart(ctrl, jobs, scorers, i, i + 1, threads, "parallel_shared");
+                boolean grpPaused = runSlabGroup(
+                        new PatientJob[]{jobs[i]}, new PatientScorer[]{scorers[i]}, threads, 1, config, acc,
+                        (lp, ck, sec) -> recordAndNotify.accept(idx, buildOutcome(jobs[idx], scorers[idx], ck, sec, boundSecs[idx])));
+                if (grpPaused) return true;
             }
-            return;
+            return false;
         }
 
         // Partition the T CPU threads cleanly across the concurrent patient slots
         int baseThreads = threads / concurrency;
         int extraThreads = threads % concurrency;
         AtomicInteger nextJob = new AtomicInteger(0);
+        AtomicBoolean anyPaused = new AtomicBoolean(false);
         ExecutorService pool = Executors.newFixedThreadPool(concurrency, r -> {
             Thread t = new Thread(r, "rings-par-patient");
             t.setDaemon(true);
@@ -346,14 +745,30 @@ public final class MultiPatientEngine {
                 final int slotThreads = baseThreads + (slot < extraThreads ? 1 : 0);
                 futs.add(pool.submit(() -> {
                     while (true) {
+                        if (anyPaused.get()) break;
+                        if (ctrl != null) {
+                            long now = System.nanoTime();
+                            if (ctrl.isStopOrExitPause(now)) {
+                                ctrl.paused.set(true);
+                                anyPaused.set(true);
+                                break;
+                            }
+                            if (ctrl.isPauseFilePresent(now) && !ctrl.waitWhilePaused("parallel_shared queue")) {
+                                anyPaused.set(true);
+                                break;
+                            }
+                        }
                         int i = nextJob.getAndIncrement();
                         if (i >= n) break;
-                        long pt0 = System.nanoTime();
-                        CheckpointIO.PatientCheckpoint[] ck = runSlabGroup(
-                                new PatientJob[]{jobs[i]}, new PatientScorer[]{scorers[i]}, slotThreads, 1, config, acc);
-                        if (ck != null) finalCkpts[i] = ck[0];
-                        patComputeSecs[i] = (System.nanoTime() - pt0) * 1e-9;
-                        if (config.liveViz() != null) config.liveViz().markPatientDone(jobs[i].patientIndex());
+                        final int idx = i;
+                        emitGroupStart(ctrl, jobs, scorers, i, i + 1, slotThreads, "parallel_shared");
+                        boolean grpPaused = runSlabGroup(
+                                new PatientJob[]{jobs[i]}, new PatientScorer[]{scorers[i]}, slotThreads, 1, config, acc,
+                                (lp, ck, sec) -> recordAndNotify.accept(idx, buildOutcome(jobs[idx], scorers[idx], ck, sec, boundSecs[idx])));
+                        if (grpPaused) {
+                            anyPaused.set(true);
+                            break;
+                        }
                     }
                 }));
             }
@@ -368,6 +783,7 @@ public final class MultiPatientEngine {
         } finally {
             pool.shutdownNow();
         }
+        return anyPaused.get();
     }
 
     // =========================================================================
@@ -526,8 +942,9 @@ public final class MultiPatientEngine {
                 slotWarmup[c] = ls.warmup();
                 if (ls.initCkpt() != null) {
                     CheckpointIO.PatientCheckpoint ck = ls.initCkpt();
-                    slotTick[c] = ck.completedSteps;
-                    slotDone[c] = ck.completedSteps >= ls.targetSteps();
+                    int initTick = ck.channelTick[ls.origCh()];
+                    slotTick[c] = initTick;
+                    slotDone[c] = initTick >= ls.targetSteps();
                     sharedPhaseVec[c] = ck.sharedPhase[ls.origCh()];
                     int bit = 1 << c;
                     int actCnt = 0, awCnt = 0;
@@ -609,22 +1026,23 @@ public final class MultiPatientEngine {
             return strideShift == 5 && activeCols == cols && (cols == 28 || cols == 32);
         }
 
-        /** Extracts one lane's canonical state into a PatientCheckpoint builder buffer. */
+        /** Extracts one lane's canonical state into a PatientCheckpoint builder buffer (read-only on slab). */
         void exportLaneToBuilder(SharedFlyWireGraph graph, int slot, CheckpointBuilder[] builders) {
             int lp = slotLocalPat[slot];
             int origC = slotOrigCh[slot];
             CheckpointBuilder b = builders[lp];
             if (b == null) return;
-            b.completedSteps = Math.max(b.completedSteps, slotTick[slot]);
+            b.channelTick[origC] = slotTick[slot];
             b.sharedPhase[origC] = sharedPhaseVec[slot];
             int bit = 1 << slot;
             double[] curOut = output[parity];
+            int[] curAct = activePerm[parity];
             for (int orig = 0; orig < nodes; orig++) {
                 int perm = graph.invOrder[orig];
                 int pi = (perm << strideShift) + slot;
                 int dst = orig * CHANNELS + origC;
                 b.phase[dst] = phase[pi];
-                b.prevOutput[dst] = curOut[pi];
+                b.prevOutput[dst] = ((curAct[perm] & bit) != 0) ? curOut[pi] : 0.0;
                 b.sleepTick[dst] = sleepTick[pi];
                 if ((materialized[perm] & bit) == 0) b.nodeState[dst] = 0;
                 else b.nodeState[dst] = (byte) (((sleeping[perm] & bit) != 0) ? 2 : 1);
@@ -632,16 +1050,20 @@ public final class MultiPatientEngine {
         }
 
         /** Compacts finished lanes out of this slab, shrinking strideShift when possible. */
-        void compactFinished(SharedFlyWireGraph graph, CheckpointBuilder[] ckBuilders) {
+        void compactFinished(SharedFlyWireGraph graph, CheckpointBuilder[] ckBuilders,
+                             int[] finishedChCount, long[] finishedChTicks) {
             int rem = 0;
             for (int c = 0; c < curSlots; c++) if (!slotDone[c]) rem++;
             if (rem == curSlots) {
                 refreshMasks();
                 return;
             }
-            if (ckBuilders != null) {
-                for (int c = 0; c < curSlots; c++) {
-                    if (slotDone[c]) exportLaneToBuilder(graph, c, ckBuilders);
+            for (int c = 0; c < curSlots; c++) {
+                if (slotDone[c]) {
+                    int lp = slotLocalPat[c];
+                    finishedChCount[lp]++;
+                    finishedChTicks[lp] += slotTick[c];
+                    if (ckBuilders != null) exportLaneToBuilder(graph, c, ckBuilders);
                 }
             }
             if (rem == 0) {
@@ -743,7 +1165,7 @@ public final class MultiPatientEngine {
         final PatientJob job;
         final PatientScorer scorer;
         final int nodes;
-        int completedSteps;
+        final int[] channelTick = new int[CHANNELS];
         final double[] sharedPhase = new double[CHANNELS];
         final double[] phase;
         final double[] prevOutput;
@@ -761,11 +1183,25 @@ public final class MultiPatientEngine {
             this.nodeState = new byte[len];
         }
 
+        void copyChannelFrom(CheckpointIO.PatientCheckpoint ck, int origC) {
+            channelTick[origC] = ck.channelTick[origC];
+            sharedPhase[origC] = ck.sharedPhase[origC];
+            for (int orig = 0; orig < nodes; orig++) {
+                int idx = orig * CHANNELS + origC;
+                phase[idx] = ck.phase[idx];
+                prevOutput[idx] = ck.prevOutput[idx];
+                sleepTick[idx] = ck.sleepTick[idx];
+                nodeState[idx] = ck.nodeState[idx];
+            }
+        }
+
         CheckpointIO.PatientCheckpoint build() {
+            int minT = channelTick[0];
+            for (int c = 1; c < CHANNELS; c++) if (channelTick[c] < minT) minT = channelTick[c];
             return new CheckpointIO.PatientCheckpoint(
-                    job.patientId(), job.group(), nodes, completedSteps, job.steps(), job.warmup(),
+                    job.patientId(), job.group(), nodes, minT, channelTick.clone(), job.steps(), job.warmup(),
                     job.threshold(), job.minimum(), scorer.collectMetrics, job.driveSha256(),
-                    sharedPhase, phase, prevOutput, sleepTick, nodeState,
+                    sharedPhase.clone(), phase, prevOutput, sleepTick, nodeState,
                     scorer.numCandidates, scorer.candToOrig.clone(),
                     scorer.streak.clone(), scorer.qualified.clone(),
                     scorer.collectMetrics ? scorer.firstResponseMs.clone() : null,
@@ -781,37 +1217,69 @@ public final class MultiPatientEngine {
         @SuppressWarnings("unused") long q0, q1, q2, q3, q4, q5, q6, q7;
     }
 
-    /** Executes a group of 1..B patients (28..28*B lanes) as packed 32-lane SIMD super-slabs. */
-    private CheckpointIO.PatientCheckpoint[] runSlabGroup(
+    /**
+     * Executes a group of 1..B patients (28..28*B lanes) as packed 32-lane SIMD super-slabs.
+     * Fires {@code onLocalDone} immediately as soon as any individual patient finishes all 28 channels.
+     * Returns {@code true} if interrupted/paused before all patients completed (saving exact RINGSCHK v2 checkpoints).
+     */
+    private boolean runSlabGroup(
             PatientJob[] jobs, PatientScorer[] scorers, int threads, int fuseK,
-            RunConfig config, TelemetryAccum acc) {
+            RunConfig config, TelemetryAccum acc, LocalPatientDoneCallback onLocalDone) {
         final int numPats = jobs.length;
         final int nodes = graph.nodes;
         final int bitWords = (nodes + 63) >>> 6;
         final int numTiles = graph.tiles.length;
         final ChannelStepHashObserver hashObs = config.hashObserver();
         final LiveVizHub liveViz = config.liveViz();
+        final RuntimeControls ctrl = config.controls();
+        final long groupStartNs = System.nanoTime();
+        final long[] pausedAccumNs = {0L};
+        final long[] lastProgressNs = {groupStartNs};
+        final long[] lastCkptNs = {groupStartNs};
+        final long[] lastCoolNs = {groupStartNs};
 
+        final boolean needBuilders = config.exportCheckpoints() || (ctrl != null && ctrl.needsCheckpointBuilders());
         CheckpointBuilder[] ckBuilders = null;
-        if (config.exportCheckpoints()) {
+        if (needBuilders) {
             ckBuilders = new CheckpointBuilder[numPats];
             for (int p = 0; p < numPats; p++) {
                 ckBuilders[p] = new CheckpointBuilder(jobs[p], scorers[p], nodes);
             }
         }
 
-        // 1. Collect all lanes; immediately fast-path dead channels (zero positive drive from t=0)
+        final int[] targetStepsByPat = new int[numPats];
+        final int[] finishedChCount = new int[numPats];
+        final long[] finishedChTicks = new long[numPats];
+        final boolean[] localDoneNotified = new boolean[numPats];
+        long initTotalChTicks = 0L;
+        long totalTargetChTicks = 0L;
+
+        // 1. Collect all lanes; immediately fast-path already-completed checkpoint lanes & dead channels
         List<LaneSpec> liveLanes = new ArrayList<>(numPats * CHANNELS);
         for (int p = 0; p < numPats; p++) {
             PatientJob job = jobs[p];
             int targetSteps = (config.stopAfterSteps() > 0) ? Math.min(job.steps(), config.stopAfterSteps()) : job.steps();
+            targetStepsByPat[p] = targetSteps;
+            totalTargetChTicks += (long) targetSteps * CHANNELS;
             double[] drv = job.driveOrig();
+            CheckpointIO.PatientCheckpoint initCk = job.initialCheckpoint();
             for (int c = 0; c < CHANNELS; c++) {
+                if (initCk != null && initCk.channelTick[c] >= targetSteps) {
+                    int doneT = initCk.channelTick[c];
+                    finishedChCount[p]++;
+                    finishedChTicks[p] += doneT;
+                    initTotalChTicks += doneT;
+                    if (ckBuilders != null) ckBuilders[p].copyChannelFrom(initCk, c);
+                    if (liveViz != null) liveViz.updatePatientStep(job.patientIndex(), doneT);
+                    continue;
+                }
+                int startT = initCk != null ? initCk.channelTick[c] : 0;
+                initTotalChTicks += startT;
                 int posCnt = 0;
-                for (int t = 0; t < targetSteps; t++) {
+                for (int t = startT; t < targetSteps; t++) {
                     if (drv[t * CHANNELS + c] > 0.0) posCnt++;
                 }
-                if (job.initialCheckpoint() == null && posCnt == 0) {
+                if (initCk == null && posCnt == 0) {
                     // Exact O(steps) dead-channel elimination: stimulus never emits positive output
                     double stimPh = 0.0, shPh = 0.0;
                     boolean stimMat = false, stimSlp = false;
@@ -841,13 +1309,15 @@ public final class MultiPatientEngine {
                         }
                     }
                     acc.deadChannelSteps.addAndGet(targetSteps);
+                    finishedChCount[p]++;
+                    finishedChTicks[p] += targetSteps;
                     if (liveViz != null) {
                         liveViz.updatePatientStep(job.patientIndex(), targetSteps);
                         liveViz.addCompletedSteps(targetSteps);
                     }
                     if (ckBuilders != null) {
                         CheckpointBuilder b = ckBuilders[p];
-                        b.completedSteps = Math.max(b.completedSteps, targetSteps);
+                        b.channelTick[c] = targetSteps;
                         b.sharedPhase[c] = shPh;
                         int stIdx = graph.stimulus * CHANNELS + c;
                         b.phase[stIdx] = stimPh;
@@ -856,16 +1326,17 @@ public final class MultiPatientEngine {
                     }
                 } else {
                     liveLanes.add(new LaneSpec(p, job.patientIndex(), c, drv, targetSteps, job.warmup(),
-                            scorers[p], job.initialCheckpoint(), (double) posCnt / Math.max(1, targetSteps)));
+                            scorers[p], initCk, (double) posCnt / Math.max(1, targetSteps - startT)));
                 }
             }
         }
 
+        // Notify any patients that were already 100% complete via dead-channel fast-path or checkpoint
+        notifyCompletedPatients(numPats, finishedChCount, localDoneNotified, config.exportCheckpoints(),
+                ckBuilders, groupStartNs, pausedAccumNs[0], onLocalDone);
+
         if (liveLanes.isEmpty()) {
-            if (ckBuilders == null) return null;
-            CheckpointIO.PatientCheckpoint[] out = new CheckpointIO.PatientCheckpoint[numPats];
-            for (int p = 0; p < numPats; p++) out[p] = ckBuilders[p].build();
-            return out;
+            return false;
         }
 
         // 2. Build slabs: default preserves intra-patient electrode correlation (1 Jaccard-ordered slab per patient,
@@ -878,8 +1349,6 @@ public final class MultiPatientEngine {
                 slabs.add(new SlabState(graph, orderedLanes.subList(i, Math.min(orderedLanes.size(), i + 32))));
             }
         } else {
-            // Group live lanes by local patient, Jaccard-cluster each patient's <=28 correlated channels,
-            // and sort patient slabs by mean positive-drive density so fused pairs match activity density!
             @SuppressWarnings("unchecked")
             List<LaneSpec>[] byPat = new List[numPats];
             double[] patDensity = new double[numPats];
@@ -905,7 +1374,7 @@ public final class MultiPatientEngine {
             t.setDaemon(true);
             return t;
         }) : null;
-        SparseScratch[] sparseScratches = new SparseScratch[wCount]; // allocated lazily only up to active sparse workers
+        SparseScratch[] sparseScratches = new SparseScratch[wCount];
 
         // Shared adaptive hotTiles state for this slab group
         SharedFlyWireGraph.PackedTile[] hotTiles = null;
@@ -914,7 +1383,6 @@ public final class MultiPatientEngine {
         int hotWindowCount = 0;
         long[] unionActiveBits = new long[bitWords];
 
-        // Reusable per-worker L2 sum buffers (up to maxFuseK = min(4, fuseK) buffers per worker!)
         int maxFuse = Math.min(4, Math.max(1, fuseK));
         int sumBufLen = graph.tilePow2 << 5;
         double[][][] workerSumBufs = new double[wCount][maxFuse][];
@@ -923,6 +1391,11 @@ public final class MultiPatientEngine {
                 workerSumBufs[w][k] = new double[sumBufLen + (((w * 4 + k) & 7) << 4)];
             }
         }
+
+        final long fInitChTicks = initTotalChTicks;
+        final long fTargetChTicks = totalTargetChTicks;
+        final CheckpointBuilder[] fCkBuilders = ckBuilders;
+        boolean groupPaused = false;
 
         try {
             while (true) {
@@ -968,24 +1441,44 @@ public final class MultiPatientEngine {
                         }
                     }
                 }
+                boolean ranSparse = false;
                 if (!sparseJobs.isEmpty()) {
+                    ranSparse = true;
                     long spT0 = System.nanoTime();
-                    runParallelSparseBursts(slabs, sparseJobs, wCount, auxPool, sparseScratches, hashObs, liveViz, acc);
+                    long nextDeadline = computeNextEventDeadlineNs(ctrl, lastProgressNs[0], lastCkptNs[0], lastCoolNs[0]);
+                    runParallelSparseBursts(slabs, sparseJobs, wCount, auxPool, sparseScratches,
+                            hashObs, liveViz, acc, ctrl, nextDeadline);
                     acc.sparseNs.addAndGet(System.nanoTime() - spT0);
-                    continue; // Re-evaluate silent skips & newly finished lanes before dense pass!
                 }
 
-                // Step C: Compact finished lanes out of slabs & drop empty slabs
+                // Step C: Compact finished lanes out of slabs, immediately save any newly completed patient(s)!
                 List<SlabState> activeSlabs = new ArrayList<>(slabs.size());
                 for (SlabState slab : slabs) {
                     if (slab.curSlots > 0) {
-                        slab.compactFinished(graph, ckBuilders);
+                        slab.compactFinished(graph, fCkBuilders, finishedChCount, finishedChTicks);
                         if (slab.curSlots > 0 && slab.hasUnfinishedLanes()) {
                             activeSlabs.add(slab);
                         }
                     }
                 }
+                notifyCompletedPatients(numPats, finishedChCount, localDoneNotified, config.exportCheckpoints(),
+                        fCkBuilders, groupStartNs, pausedAccumNs[0], onLocalDone);
+
                 if (activeSlabs.isEmpty()) break;
+
+                // Step C2: Handle live progress, periodic checkpointing, safe pause (wait/exit), Ctrl+C, and cooldown!
+                if (ctrl != null) {
+                    if (handleRuntimeEvents(jobs, activeSlabs, fCkBuilders, finishedChCount, finishedChTicks,
+                            localDoneNotified, targetStepsByPat, fInitChTicks, fTargetChTicks,
+                            groupStartNs, pausedAccumNs, lastProgressNs, lastCkptNs, lastCoolNs, ctrl)) {
+                        groupPaused = true;
+                        break;
+                    }
+                }
+
+                if (ranSparse) {
+                    continue; // Re-evaluate silent skips & newly sparse-eligible lanes before dense pass!
+                }
 
                 // Step D: Unified Shared-Edge Multi-Slab Dense Burst (1 Phaser barrier per step for ALL active slabs!)
                 int nActSlabs = activeSlabs.size();
@@ -1076,6 +1569,22 @@ public final class MultiPatientEngine {
 
                         acc.denseSteps.incrementAndGet();
                         burstStep[0] = stepDone + 1;
+
+                        // Live terminal progress & runtime event polling (zero overhead: 1 nanoTime/step!)
+                        if (ctrl != null) {
+                            long now = System.nanoTime();
+                            if (ctrl.progressEveryNs > 0 && now - lastProgressNs[0] >= ctrl.progressEveryNs) {
+                                emitGroupProgress(jobs, denseArr, finishedChCount, finishedChTicks,
+                                        localDoneNotified, targetStepsByPat, fInitChTicks, fTargetChTicks,
+                                        groupStartNs, pausedAccumNs[0], now, ctrl);
+                                lastProgressNs[0] = now;
+                            }
+                            if (ctrl.isAnyInterrupt(now)
+                                    || (ctrl.checkpointEveryNs > 0 && now - lastCkptNs[0] >= ctrl.checkpointEveryNs)
+                                    || (ctrl.cooldownEveryNs > 0 && ctrl.cooldownSeconds > 0 && now - lastCoolNs[0] >= ctrl.cooldownEveryNs)) {
+                                stopBurst = true;
+                            }
+                        }
 
                         // Check if hotTiles needs rebuild at window boundary (MUST run even when burst ends at step 64!)
                         if (hotWinRef[0] >= HOT_WINDOW_STEPS) {
@@ -1280,11 +1789,180 @@ public final class MultiPatientEngine {
         } finally {
             if (auxPool != null) auxPool.shutdownNow();
         }
+        return groupPaused;
+    }
 
-        if (ckBuilders == null) return null;
-        CheckpointIO.PatientCheckpoint[] result = new CheckpointIO.PatientCheckpoint[numPats];
-        for (int p = 0; p < numPats; p++) result[p] = ckBuilders[p].build();
-        return result;
+    private void notifyCompletedPatients(
+            int numPats, int[] finishedChCount, boolean[] localDoneNotified,
+            boolean exportCkpt, CheckpointBuilder[] ckBuilders,
+            long groupStartNs, long pausedAccumNs, LocalPatientDoneCallback onLocalDone) {
+        for (int p = 0; p < numPats; p++) {
+            if (!localDoneNotified[p] && finishedChCount[p] >= CHANNELS) {
+                localDoneNotified[p] = true;
+                CheckpointIO.PatientCheckpoint finalCk = (exportCkpt && ckBuilders != null && ckBuilders[p] != null)
+                        ? ckBuilders[p].build() : null;
+                if (ckBuilders != null) ckBuilders[p] = null; // Free ~81 MB checkpoint buffer immediately!
+                double computeSec = Math.max(0.0, (System.nanoTime() - groupStartNs - pausedAccumNs) * 1e-9);
+                onLocalDone.onLocalDone(p, finalCk, computeSec);
+            }
+        }
+    }
+
+    private static long computeNextEventDeadlineNs(RuntimeControls ctrl, long lastProgressNs,
+                                                   long lastCkptNs, long lastCoolNs) {
+        if (ctrl == null) return 0L;
+        long best = Long.MAX_VALUE;
+        if (ctrl.progressEveryNs > 0) best = Math.min(best, lastProgressNs + ctrl.progressEveryNs);
+        if (ctrl.checkpointEveryNs > 0) best = Math.min(best, lastCkptNs + ctrl.checkpointEveryNs);
+        if (ctrl.cooldownEveryNs > 0 && ctrl.cooldownSeconds > 0) best = Math.min(best, lastCoolNs + ctrl.cooldownEveryNs);
+        return best == Long.MAX_VALUE ? 0L : best;
+    }
+
+    private void snapshotActiveSlabsAndEmitCheckpoints(
+            List<SlabState> activeSlabs, CheckpointBuilder[] ckBuilders,
+            boolean[] localDoneNotified, RuntimeControls ctrl, String reason) {
+        if (ckBuilders == null || ctrl == null || ctrl.checkpointListener == null) return;
+        for (SlabState slab : activeSlabs) {
+            for (int c = 0; c < slab.curSlots; c++) {
+                if (!slab.slotDone[c]) {
+                    slab.exportLaneToBuilder(graph, c, ckBuilders);
+                }
+            }
+        }
+        for (int p = 0; p < ckBuilders.length; p++) {
+            if (!localDoneNotified[p] && ckBuilders[p] != null) {
+                ctrl.notifyCheckpoint(ckBuilders[p].build(), reason);
+            }
+        }
+    }
+
+    private boolean handleRuntimeEvents(
+            PatientJob[] jobs, List<SlabState> activeSlabs, CheckpointBuilder[] ckBuilders,
+            int[] finishedChCount, long[] finishedChTicks, boolean[] localDoneNotified,
+            int[] targetStepsByPat, long initTotalChTicks, long totalTargetChTicks,
+            long groupStartNs, long[] pausedAccumNs,
+            long[] lastProgressNs, long[] lastCkptNs, long[] lastCoolNs,
+            RuntimeControls ctrl) {
+        long now = System.nanoTime();
+        if (ctrl.progressEveryNs > 0 && now - lastProgressNs[0] >= ctrl.progressEveryNs) {
+            emitGroupProgress(jobs, activeSlabs.toArray(new SlabState[0]), finishedChCount, finishedChTicks,
+                    localDoneNotified, targetStepsByPat, initTotalChTicks, totalTargetChTicks,
+                    groupStartNs, pausedAccumNs[0], now, ctrl);
+            lastProgressNs[0] = now;
+        }
+
+        // Priority 1: Ctrl+C / stop sentinel OR PAUSE file in "exit" mode
+        if (ctrl.isStopOrExitPause(now)) {
+            String reason = ctrl.isStopRequested(now) ? "interrupt" : "pause-exit";
+            snapshotActiveSlabsAndEmitCheckpoints(activeSlabs, ckBuilders, localDoneNotified, ctrl, reason);
+            ctrl.paused.set(true);
+            return true;
+        }
+
+        // Priority 2: PAUSE file in "wait" mode (save checkpoint immediately, then park at 0% CPU!)
+        if (ctrl.isPauseFilePresent(now)) {
+            snapshotActiveSlabsAndEmitCheckpoints(activeSlabs, ckBuilders, localDoneNotified, ctrl, "pause-wait");
+            lastCkptNs[0] = System.nanoTime();
+            long pauseT0 = System.nanoTime();
+            String ctx = jobs.length == 1 ? jobs[0].patientId() : ("batch(" + jobs.length + ")");
+            boolean resumed = ctrl.waitWhilePaused(ctx);
+            long pauseEnd = System.nanoTime();
+            pausedAccumNs[0] += (pauseEnd - pauseT0);
+            lastProgressNs[0] = pauseEnd;
+            lastCoolNs[0] = pauseEnd;
+            if (!resumed) {
+                ctrl.paused.set(true);
+                return true;
+            }
+            return false;
+        }
+
+        // Priority 3: Periodic mid-recording checkpoint
+        if (ctrl.checkpointEveryNs > 0 && now - lastCkptNs[0] >= ctrl.checkpointEveryNs) {
+            snapshotActiveSlabsAndEmitCheckpoints(activeSlabs, ckBuilders, localDoneNotified, ctrl, "periodic");
+            lastCkptNs[0] = System.nanoTime();
+        }
+
+        // Priority 4: Mid-patient time-based thermal cooldown (checkpoint first, then 0% CPU sleep)
+        if (ctrl.cooldownEveryNs > 0 && ctrl.cooldownSeconds > 0 && now - lastCoolNs[0] >= ctrl.cooldownEveryNs) {
+            snapshotActiveSlabsAndEmitCheckpoints(activeSlabs, ckBuilders, localDoneNotified, ctrl, "cooldown");
+            lastCkptNs[0] = System.nanoTime();
+            long coolT0 = System.nanoTime();
+            boolean resumed = ctrl.cooldownSleep(ctrl.cooldownSeconds,
+                    "Periodic thermal cooldown (" + (ctrl.cooldownEveryNs / 60_000_000_000L) + " min elapsed)");
+            long coolEnd = System.nanoTime();
+            pausedAccumNs[0] += (coolEnd - coolT0);
+            lastProgressNs[0] = coolEnd;
+            lastCoolNs[0] = coolEnd;
+            if (!resumed) {
+                ctrl.paused.set(true);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void emitGroupProgress(
+            PatientJob[] jobs, SlabState[] slabs, int[] finishedChCount, long[] finishedChTicks,
+            boolean[] localDoneNotified, int[] targetStepsByPat,
+            long initTotalChTicks, long totalTargetChTicks,
+            long groupStartNs, long pausedAccumNs, long now, RuntimeControls ctrl) {
+        if (ctrl == null || ctrl.progressListener == null) return;
+        int numPats = jobs.length;
+        long totalCurChTicks = 0L;
+        int activePatients = 0;
+        int activeCh = 0;
+        int totalChActivePats = 0;
+        int minMs = Integer.MAX_VALUE;
+        int maxMs = 0;
+        long activePatsCurTicks = 0L;
+        int totalMsRef = 0;
+        String singlePid = null;
+
+        for (int p = 0; p < numPats; p++) {
+            totalCurChTicks += finishedChTicks[p];
+            if (!localDoneNotified[p]) {
+                activePatients++;
+                totalChActivePats += CHANNELS;
+                activePatsCurTicks += finishedChTicks[p];
+                if (finishedChCount[p] > 0 && targetStepsByPat[p] > maxMs) maxMs = targetStepsByPat[p];
+                if (targetStepsByPat[p] > totalMsRef) totalMsRef = targetStepsByPat[p];
+                if (singlePid == null) singlePid = jobs[p].patientId();
+            }
+        }
+        for (SlabState sl : slabs) {
+            for (int c = 0; c < sl.curSlots; c++) {
+                int t = sl.slotTick[c];
+                totalCurChTicks += t;
+                int lp = sl.slotLocalPat[c];
+                if (!localDoneNotified[lp]) {
+                    activePatsCurTicks += t;
+                    if (!sl.slotDone[c]) activeCh++;
+                    if (t < minMs) minMs = t;
+                    if (t > maxMs) maxMs = t;
+                }
+            }
+        }
+        if (minMs == Integer.MAX_VALUE) minMs = maxMs;
+        double avgMs = totalChActivePats > 0 ? ((double) activePatsCurTicks / totalChActivePats) : 0.0;
+        double elapsedSec = Math.max(1e-6, (now - groupStartNs - pausedAccumNs) * 1e-9);
+        double deltaPatSec = Math.max(0.0, (double) (totalCurChTicks - initTotalChTicks) / (CHANNELS * 1000.0));
+        double speed = deltaPatSec / elapsedSec;
+        double remPatSec = Math.max(0.0, (double) (totalTargetChTicks - totalCurChTicks) / (CHANNELS * 1000.0));
+        double etaSec = speed > 1e-9 ? (remPatSec / speed) : -1.0;
+
+        Runtime rt = Runtime.getRuntime();
+        double usedMb = (rt.totalMemory() - rt.freeMemory()) / 1048576.0;
+        int doneNow = ctrl.cohortDoneBase + ctrl.sessionCompleted.get();
+        int tot = ctrl.cohortTotal > 0 ? ctrl.cohortTotal : numPats;
+        String label = (activePatients == 1 && singlePid != null)
+                ? singlePid
+                : ("batch(" + activePatients + "/" + numPats + ")");
+
+        ctrl.emitProgress(new ProgressSnapshot(
+                label, activePatients, numPats, doneNow, tot,
+                minMs, avgMs, maxMs, totalMsRef, activeCh, totalChActivePats,
+                elapsedSec, speed, etaSec, usedMb));
     }
 
     private void prepareDenseStep(SlabState[] denseArr, int bitWords, long[] unionActiveBits,
@@ -1556,7 +2234,8 @@ public final class MultiPatientEngine {
     /** Executes sparse bursts in parallel across all eligible sparse lanes across all slabs, then commits race-free. */
     private void runParallelSparseBursts(List<SlabState> slabs, List<int[]> sparseJobs, int wCount,
                                          ExecutorService auxPool, SparseScratch[] scratches,
-                                         ChannelStepHashObserver hashObs, LiveVizHub liveViz, TelemetryAccum acc) {
+                                         ChannelStepHashObserver hashObs, LiveVizHub liveViz, TelemetryAccum acc,
+                                         RuntimeControls ctrl, long nextEventDeadlineNs) {
         int nJobs = sparseJobs.size();
         SparseBurstResult[] results = new SparseBurstResult[nJobs];
         int[][] prevActPerms = new int[nJobs][];
@@ -1606,7 +2285,7 @@ public final class MultiPatientEngine {
             for (int j = 0; j < nJobs; j++) {
                 SlabState slab = slabs.get(sparseJobs.get(j)[0]);
                 int slot = sparseJobs.get(j)[1];
-                runOneSparseBurst(slab, slot, scratches[0], results[j], hashObs, liveViz);
+                runOneSparseBurst(slab, slot, scratches[0], results[j], hashObs, liveViz, ctrl, nextEventDeadlineNs);
             }
         } else {
             List<Future<?>> futs = new ArrayList<>(workers - 1);
@@ -1618,7 +2297,7 @@ public final class MultiPatientEngine {
                         if (j >= nJobs) break;
                         SlabState slab = slabs.get(sparseJobs.get(j)[0]);
                         int slot = sparseJobs.get(j)[1];
-                        runOneSparseBurst(slab, slot, scr, results[j], hashObs, liveViz);
+                        runOneSparseBurst(slab, slot, scr, results[j], hashObs, liveViz, ctrl, nextEventDeadlineNs);
                     }
                 }));
             }
@@ -1627,7 +2306,7 @@ public final class MultiPatientEngine {
                 if (j >= nJobs) break;
                 SlabState slab = slabs.get(sparseJobs.get(j)[0]);
                 int slot = sparseJobs.get(j)[1];
-                runOneSparseBurst(slab, slot, scratches[0], results[j], hashObs, liveViz);
+                runOneSparseBurst(slab, slot, scratches[0], results[j], hashObs, liveViz, ctrl, nextEventDeadlineNs);
             }
             for (Future<?> f : futs) {
                 try { f.get(); }
@@ -1709,7 +2388,8 @@ public final class MultiPatientEngine {
 
     /** Exact outgoing-CSR sparse burst for one lane (slot) inside a slab. */
     private void runOneSparseBurst(SlabState slab, int slot, SparseScratch scr, SparseBurstResult res,
-                                   ChannelStepHashObserver hashObs, LiveVizHub liveViz) {
+                                   ChannelStepHashObserver hashObs, LiveVizHub liveViz,
+                                   RuntimeControls ctrl, long nextEventDeadlineNs) {
         final int origC = slab.slotOrigCh[slot];
         final int globalPat = slab.slotGlobalPat[slot];
         final int target = slab.slotTargetSteps[slot];
@@ -1757,6 +2437,12 @@ public final class MultiPatientEngine {
         int stepsRun = 0;
 
         while (t < target && actCnt <= SPARSE_ACT_LIMIT && awakeCnt <= SPARSE_AWAKE_LIMIT) {
+            if (ctrl != null && (stepsRun & 63) == 0 && stepsRun > 0) {
+                long now = System.nanoTime();
+                if (ctrl.isAnyInterrupt(now) || (nextEventDeadlineNs > 0L && now >= nextEventDeadlineNs)) {
+                    break;
+                }
+            }
             if (actCnt == 0 && awakeCnt == 0) {
                 // O(1) inline silent skip inside sparse burst!
                 double u = drv[t * CHANNELS + origC];
@@ -2069,9 +2755,9 @@ public final class MultiPatientEngine {
     // SMALL / UNSORTED GRAPH EXACT REFERENCE CSR FALLBACK
     // =========================================================================
 
-    private void runFallbackAll(PatientJob[] jobs, PatientScorer[] scorers, RunConfig config,
-                                CheckpointIO.PatientCheckpoint[] finalCkpts,
-                                double[] patComputeSecs, TelemetryAccum acc) {
+    private boolean runFallbackAll(PatientJob[] jobs, PatientScorer[] scorers, double[] boundSecs,
+                                   RunConfig config, TelemetryAccum acc,
+                                   java.util.function.BiConsumer<Integer, PatientOutcome> recordAndNotify) {
         int nodes = graph.nodes;
         int[] row = graph.row;
         int[] pre = graph.pre;
@@ -2079,13 +2765,24 @@ public final class MultiPatientEngine {
         int stim = graph.stimulus;
         ChannelStepHashObserver hashObs = config.hashObserver();
         LiveVizHub liveViz = config.liveViz();
+        RuntimeControls ctrl = config.controls();
+        int doneSinceCool = 0;
 
         for (int p = 0; p < jobs.length; p++) {
+            if (ctrl != null) {
+                long now = System.nanoTime();
+                if (ctrl.isStopOrExitPause(now)) { ctrl.paused.set(true); return true; }
+                if (ctrl.isPauseFilePresent(now) && !ctrl.waitWhilePaused("before " + jobs[p].patientId())) return true;
+            }
+            emitGroupStart(ctrl, jobs, scorers, p, p + 1, 1, config.mode());
             long pt0 = System.nanoTime();
+            long pausedNs = 0L;
+            long lastProgressNs = pt0;
+            long lastCkptNs = pt0;
+            long lastCoolNs = pt0;
             PatientJob job = jobs[p];
             PatientScorer sc = scorers[p];
             int target = (config.stopAfterSteps() > 0) ? Math.min(job.steps(), config.stopAfterSteps()) : job.steps();
-            int startStep = 0;
 
             double[] phase = new double[nodes * CHANNELS];
             double[] prevOut = new double[nodes * CHANNELS];
@@ -2093,31 +2790,43 @@ public final class MultiPatientEngine {
             int[] sleepTick = new int[nodes * CHANNELS];
             byte[] state = new byte[nodes * CHANNELS];
             double[] shPhase = new double[CHANNELS];
+            int[] chTick = new int[CHANNELS];
 
             if (job.initialCheckpoint() != null) {
                 CheckpointIO.PatientCheckpoint ck = job.initialCheckpoint();
-                startStep = ck.completedSteps;
+                System.arraycopy(ck.channelTick, 0, chTick, 0, CHANNELS);
                 System.arraycopy(ck.sharedPhase, 0, shPhase, 0, CHANNELS);
                 System.arraycopy(ck.phase, 0, phase, 0, phase.length);
                 System.arraycopy(ck.prevOutput, 0, prevOut, 0, prevOut.length);
                 System.arraycopy(ck.sleepTick, 0, sleepTick, 0, sleepTick.length);
                 System.arraycopy(ck.nodeState, 0, state, 0, state.length);
             }
+            int minTick = target;
+            long initChTicks = 0L;
+            for (int c = 0; c < CHANNELS; c++) {
+                if (chTick[c] < minTick) minTick = chTick[c];
+                initChTicks += chTick[c];
+            }
 
             double[] drv = job.driveOrig();
-            for (int t = startStep; t < target; t++) {
+            boolean patPaused = false;
+            for (int t = minTick; t < target; t++) {
                 boolean scoring = t >= job.warmup();
                 for (int n = 0; n < nodes; n++) {
                     int e0 = row[n], e1 = row[n + 1];
                     int nBase = n * CHANNELS;
                     int ci = sc.permToCand[n];
                     for (int c = 0; c < CHANNELS; c++) {
+                        int idx = nBase + c;
+                        if (t < chTick[c]) {
+                            nextOut[idx] = prevOut[idx];
+                            continue;
+                        }
                         double s = 0.0;
                         for (int e = e0; e < e1; e++) {
                             s += weights[e] * prevOut[pre[e] * CHANNELS + c];
                         }
                         double u = (n == stim ? drv[t * CHANNELS + c] : 0.0) + 0.4 * s;
-                        int idx = nBase + c;
                         byte st = state[idx];
                         double v = 0.0;
                         if (st == 0) {
@@ -2148,12 +2857,22 @@ public final class MultiPatientEngine {
                         }
                     }
                 }
-                for (int c = 0; c < CHANNELS; c++) shPhase[c] = SharedFlyWireGraph.advance(shPhase[c], 0.0);
+                int advancedCh = 0;
+                boolean[] chRan = new boolean[CHANNELS];
+                for (int c = 0; c < CHANNELS; c++) {
+                    if (t >= chTick[c]) {
+                        shPhase[c] = SharedFlyWireGraph.advance(shPhase[c], 0.0);
+                        chTick[c] = t + 1;
+                        chRan[c] = true;
+                        advancedCh++;
+                    }
+                }
                 double[] tmp = prevOut; prevOut = nextOut; nextOut = tmp;
                 acc.denseSteps.incrementAndGet();
 
                 if (hashObs != null) {
                     for (int c = 0; c < CHANNELS; c++) {
+                        if (!chRan[c]) continue;
                         long oH = 0xcbf29ce484222325L, pH = 0xcbf29ce484222325L;
                         double sum = 0.0, max = 0.0;
                         int nnz = 0;
@@ -2173,9 +2892,9 @@ public final class MultiPatientEngine {
                 }
                 if (liveViz != null) {
                     liveViz.updatePatientStep(job.patientIndex(), t + 1);
-                    liveViz.addCompletedSteps(CHANNELS);
+                    liveViz.addCompletedSteps(advancedCh);
                     for (int c = 0; c < CHANNELS; c++) {
-                        if (liveViz.isWatched(job.patientIndex(), c, t + 1)) {
+                        if (chRan[c] && liveViz.isWatched(job.patientIndex(), c, t + 1)) {
                             int[] aIdx = new int[nodes];
                             double[] aVal = new double[nodes];
                             int cnt = 0;
@@ -2187,22 +2906,103 @@ public final class MultiPatientEngine {
                         }
                     }
                 }
+
+                if (ctrl != null && t + 1 < target) {
+                    long now = System.nanoTime();
+                    if (ctrl.progressEveryNs > 0 && now - lastProgressNs >= ctrl.progressEveryNs) {
+                        long curChTicks = 0L;
+                        int mn = target, mx = 0;
+                        for (int c = 0; c < CHANNELS; c++) {
+                            curChTicks += chTick[c];
+                            if (chTick[c] < mn) mn = chTick[c];
+                            if (chTick[c] > mx) mx = chTick[c];
+                        }
+                        double elSec = Math.max(1e-6, (now - pt0 - pausedNs) * 1e-9);
+                        double spd = Math.max(0.0, (curChTicks - initChTicks) / (CHANNELS * 1000.0)) / elSec;
+                        double eta = spd > 1e-9 ? (((long) target * CHANNELS - curChTicks) / (CHANNELS * 1000.0)) / spd : -1.0;
+                        Runtime rt = Runtime.getRuntime();
+                        double usedMb = (rt.totalMemory() - rt.freeMemory()) / 1048576.0;
+                        ctrl.emitProgress(new ProgressSnapshot(
+                                job.patientId(), 1, 1,
+                                ctrl.cohortDoneBase + ctrl.sessionCompleted.get(),
+                                ctrl.cohortTotal > 0 ? ctrl.cohortTotal : jobs.length,
+                                mn, (double) curChTicks / CHANNELS, mx, target,
+                                CHANNELS, CHANNELS, elSec, spd, eta, usedMb));
+                        lastProgressNs = now;
+                    }
+                    if (ctrl.isStopOrExitPause(now)) {
+                        ctrl.notifyCheckpoint(buildFallbackCheckpoint(job, sc, nodes, chTick, shPhase, phase, prevOut, sleepTick, state),
+                                ctrl.isStopRequested(now) ? "interrupt" : "pause-exit");
+                        ctrl.paused.set(true);
+                        patPaused = true;
+                        break;
+                    }
+                    if (ctrl.isPauseFilePresent(now)) {
+                        ctrl.notifyCheckpoint(buildFallbackCheckpoint(job, sc, nodes, chTick, shPhase, phase, prevOut, sleepTick, state),
+                                "pause-wait");
+                        lastCkptNs = System.nanoTime();
+                        long p0 = System.nanoTime();
+                        boolean resumed = ctrl.waitWhilePaused(job.patientId());
+                        long p1 = System.nanoTime();
+                        pausedNs += (p1 - p0);
+                        lastProgressNs = p1;
+                        lastCoolNs = p1;
+                        if (!resumed) { patPaused = true; break; }
+                    } else if (ctrl.checkpointEveryNs > 0 && now - lastCkptNs >= ctrl.checkpointEveryNs) {
+                        ctrl.notifyCheckpoint(buildFallbackCheckpoint(job, sc, nodes, chTick, shPhase, phase, prevOut, sleepTick, state),
+                                "periodic");
+                        lastCkptNs = System.nanoTime();
+                    }
+                    if (ctrl.cooldownEveryNs > 0 && ctrl.cooldownSeconds > 0 && now - lastCoolNs >= ctrl.cooldownEveryNs) {
+                        ctrl.notifyCheckpoint(buildFallbackCheckpoint(job, sc, nodes, chTick, shPhase, phase, prevOut, sleepTick, state),
+                                "cooldown");
+                        lastCkptNs = System.nanoTime();
+                        long c0 = System.nanoTime();
+                        boolean resumed = ctrl.cooldownSleep(ctrl.cooldownSeconds,
+                                "Periodic thermal cooldown (" + (ctrl.cooldownEveryNs / 60_000_000_000L) + " min elapsed)");
+                        long c1 = System.nanoTime();
+                        pausedNs += (c1 - c0);
+                        lastProgressNs = c1;
+                        lastCoolNs = c1;
+                        if (!resumed) { patPaused = true; break; }
+                    }
+                }
             }
-            if (config.exportCheckpoints()) {
-                finalCkpts[p] = new CheckpointIO.PatientCheckpoint(
-                        job.patientId(), job.group(), nodes, target, job.steps(), job.warmup(),
-                        job.threshold(), job.minimum(), sc.collectMetrics, job.driveSha256(),
-                        shPhase, phase, prevOut, sleepTick, state,
-                        sc.numCandidates, sc.candToOrig.clone(),
-                        sc.streak.clone(), sc.qualified.clone(),
-                        sc.collectMetrics ? sc.firstResponseMs.clone() : null,
-                        sc.collectMetrics ? sc.episodeCount.clone() : null,
-                        sc.collectMetrics ? sc.totalDurationMs.clone() : null,
-                        sc.collectMetrics ? sc.maxOutputAmp.clone() : null);
+            if (patPaused) return true;
+
+            CheckpointIO.PatientCheckpoint finalCk = config.exportCheckpoints()
+                    ? buildFallbackCheckpoint(job, sc, nodes, chTick, shPhase, phase, prevOut, sleepTick, state)
+                    : null;
+            double compSec = Math.max(0.0, (System.nanoTime() - pt0 - pausedNs) * 1e-9);
+            recordAndNotify.accept(p, buildOutcome(job, sc, finalCk, compSec, boundSecs[p]));
+            doneSinceCool++;
+            if (ctrl != null && ctrl.cooldownEveryPatients > 0 && ctrl.cooldownSeconds > 0
+                    && doneSinceCool >= ctrl.cooldownEveryPatients && p + 1 < jobs.length) {
+                int coolBatch = doneSinceCool;
+                doneSinceCool = 0;
+                if (!ctrl.cooldownSleep(ctrl.cooldownSeconds, "Completed " + coolBatch + " patient(s)")) {
+                    return true;
+                }
             }
-            patComputeSecs[p] = (System.nanoTime() - pt0) * 1e-9;
-            if (liveViz != null) liveViz.markPatientDone(job.patientIndex());
         }
+        return false;
+    }
+
+    private CheckpointIO.PatientCheckpoint buildFallbackCheckpoint(
+            PatientJob job, PatientScorer sc, int nodes, int[] chTick,
+            double[] shPhase, double[] phase, double[] prevOut, int[] sleepTick, byte[] state) {
+        int minT = chTick[0];
+        for (int c = 1; c < CHANNELS; c++) if (chTick[c] < minT) minT = chTick[c];
+        return new CheckpointIO.PatientCheckpoint(
+                job.patientId(), job.group(), nodes, minT, chTick.clone(), job.steps(), job.warmup(),
+                job.threshold(), job.minimum(), sc.collectMetrics, job.driveSha256(),
+                shPhase.clone(), phase, prevOut, sleepTick, state,
+                sc.numCandidates, sc.candToOrig.clone(),
+                sc.streak.clone(), sc.qualified.clone(),
+                sc.collectMetrics ? sc.firstResponseMs.clone() : null,
+                sc.collectMetrics ? sc.episodeCount.clone() : null,
+                sc.collectMetrics ? sc.totalDurationMs.clone() : null,
+                sc.collectMetrics ? sc.maxOutputAmp.clone() : null);
     }
 
     // =========================================================================

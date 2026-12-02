@@ -64,26 +64,27 @@ def write_synthetic_graph(path: Path, n_nodes: int, edges: list[tuple[int, int, 
 
 
 def make_tiled_synthetic_graph(path: Path, n_nodes: int = 2304, seed: int = 42) -> int:
-    """Creates a >=2048-node directed graph exercising tiled PackedTile + hotTiles + sparse/dense."""
+    """Creates a >=2048-node strictly-sorted directed graph exercising tiled PackedTile + hotTiles + sparse/dense."""
     rng = np.random.default_rng(seed)
     edges: list[tuple[int, int, float]] = []
     # Build a dense reachable core from node 0 with strong positive & negative weights
     # so signals propagate broadly across multiple tiles and trigger real responders!
-    for dst in range(1, 96):
-        w = float(rng.choice([0.9, 0.75, 0.6, -0.45]))
-        edges.append((0, dst, w))
     for dst in range(1, n_nodes):
-        # Connect from lower-index and nearby nodes with sparse random edges
         k = int(rng.integers(3, 8))
-        srcs = set()
-        if dst < 600:
-            srcs.add(int(rng.integers(0, max(1, min(dst, 96)))))
+        srcs: set[int] = set()
+        if dst < 96:
+            srcs.add(0)
+        elif dst < 600:
+            srcs.add(int(rng.integers(0, min(dst, 96))))
         while len(srcs) < k:
             s = int(rng.integers(0, n_nodes))
             if s != dst:
                 srcs.add(s)
         for s in sorted(srcs):
-            w = float(rng.choice([0.8, 0.5, 0.35, -0.3, -0.6]))
+            if s == 0 and dst < 96:
+                w = float(rng.choice([0.9, 0.75, 0.6, -0.45]))
+            else:
+                w = float(rng.choice([0.8, 0.5, 0.35, -0.3, -0.6]))
             edges.append((s, dst, w))
     return write_synthetic_graph(path, n_nodes, edges, stimulus_idx=0)
 
@@ -262,8 +263,9 @@ class TestMultiPatientEngine(unittest.TestCase):
         for label, mode, threads, bsize, fk, scalar in configs:
             out_d = work / f"out_{label}"
             h_d = work / f"hash_{label}"
-            self._run_multi(tsv, out_d, mode=mode, threads=threads, batch_size=bsize,
-                            fuse_k=fk, scalar=scalar, hash_dir=h_d)
+            tel = self._run_multi(tsv, out_d, mode=mode, threads=threads, batch_size=bsize,
+                                  fuse_k=fk, scalar=scalar, hash_dir=h_d)
+            self.assertGreater(tel["tiles"], 0, f"Expected true tiledMode (tiles > 0) for {label}")
             for i in range(num_pats):
                 pid = f"SYN_{i:02d}"
                 got_map = read_ringsegr(out_d / f"{pid}.responses.bin")
@@ -458,6 +460,377 @@ class TestMultiPatientEngine(unittest.TestCase):
                                            read_ringsegr(out_on / f"{pid}.responses.bin")))
             self.assertEqual(read_hashes_tsv(h_off / f"{pid}.hashes.tsv"),
                              read_hashes_tsv(h_on / f"{pid}.hashes.tsv"))
+
+    def _make_manifest(self, work: Path, pids: list[str], drives: list[np.ndarray], steps: int) -> Path:
+        pats = []
+        for i, (pid, drv) in enumerate(zip(pids, drives)):
+            dp = work / f"{pid}.drive.bin"
+            write_ringseeg(dp, drv)
+            pats.append({
+                "patient_id": pid,
+                "group": "Wildtype" if i % 2 == 0 else "Heterozygous",
+                "path": str(dp),
+                "drive_bin": str(dp),
+                "window_start_ms": 1000 * i,
+                "window_ms": steps,
+            })
+        man = {
+            "stimulus_flywire_id": str(self.stim_id),
+            "canonical_28_channels": run_multi.CANONICAL_28_CHANNELS,
+            "scale_uv": 100.0,
+            "threshold": 0.001,
+            "min_duration_ms": 5,
+            "patients": pats,
+        }
+        mp = work / "manifest.json"
+        mp.write_text(json.dumps(man, indent=2), encoding="utf-8")
+        return mp
+
+    def test_07_immediate_save_pause_exit_and_auto_resume(self) -> None:
+        """Immediate per-patient save, periodic RINGSCHK v2 checkpoint, PAUSE exit-42, and automatic bit-exact resume."""
+        work = self.tmp / "t07"
+        work.mkdir()
+        steps = 2400
+        pids = ["PA_00", "PA_01", "PA_02"]
+        drives = make_diverse_drives(3, steps, seed=707)
+        manifest_path = self._make_manifest(work, pids, drives, steps)
+
+        # Ground-truth uninterrupted reference via run_multi.py
+        out_ref = work / "out_ref"
+        ref_cmd = [
+            sys.executable, str(MULTI_DIR / "run_multi.py"),
+            "--manifest", str(manifest_path),
+            "--graph", str(self.graph_path),
+            "--out-dir", str(out_ref),
+            "--build-dir", str(self.build_vec),
+            "--mode", "sequential", "--threads", "4", "--batch-size", "1",
+            "--collect-metrics", "--save-candidate-ids", "--no-checkpoints", "--quiet-progress",
+        ]
+        subprocess.run(ref_cmd, check=True, capture_output=True, text=True)
+
+        # Phase 1: run_multi.py with 1 thread, immediate save, periodic checkpoint=1s, PAUSE mode=exit
+        out_run = work / "out_run"
+        pause_file = out_run / "PAUSE"
+        run_cmd = [
+            sys.executable, str(MULTI_DIR / "run_multi.py"),
+            "--manifest", str(manifest_path),
+            "--graph", str(self.graph_path),
+            "--out-dir", str(out_run),
+            "--build-dir", str(self.build_vec),
+            "--mode", "sequential", "--threads", "1", "--batch-size", "1", "--wave-size", "3",
+            "--collect-metrics", "--save-candidate-ids",
+            "--checkpoint-every-sec", "1", "--progress-every-sec", "1",
+            "--pause-file", str(pause_file), "--pause-mode", "exit",
+        ]
+        stderr_lines: list[str] = []
+        paused_triggered = threading.Event()
+        with subprocess.Popen(run_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, encoding="utf-8", errors="replace") as proc:
+            def _watch_stderr() -> None:
+                assert proc.stderr is not None
+                for line in proc.stderr:
+                    stderr_lines.append(line)
+                    # Once patient 1 (index 2/3) starts, wait briefly so it advances mid-recording, then trigger PAUSE
+                    if "[START 2/3]" in line and not paused_triggered.is_set():
+                        paused_triggered.set()
+                        time.sleep(0.15)
+                        pause_file.write_text("cool laptop\n", encoding="utf-8")
+
+            t_err = threading.Thread(target=_watch_stderr, daemon=True)
+            t_err.start()
+            _stdout_p1 = proc.stdout.read() if proc.stdout else ""
+            rc1 = proc.wait(timeout=120)
+            t_err.join(timeout=5)
+        stderr_p1 = "".join(stderr_lines)
+
+        self.assertEqual(rc1, run_multi.EXIT_PAUSED, f"Expected exit 42 on pause-exit; got {rc1}\nSTDERR:\n{stderr_p1}")
+        self.assertIn("[SAVED 1/3] PA_00", stderr_p1)
+        self.assertIn("[CKPT", stderr_p1)
+
+        # Patient 0 MUST already be saved immediately and its checkpoint deleted
+        self.assertTrue((out_run / "PA_00.responses.bin").is_file())
+        self.assertTrue((out_run / "PA_00.summary.json").is_file())
+        self.assertFalse((out_run / "_checkpoints" / "PA_00.ckpt.bin").exists())
+
+        # Patient 1 MUST NOT have premature final files, and MUST have a valid RINGSCHK v2 mid-recording checkpoint
+        self.assertFalse((out_run / "PA_01.responses.bin").exists())
+        ck_p1 = out_run / "_checkpoints" / "PA_01.ckpt.bin"
+        self.assertTrue(ck_p1.is_file(), f"Missing mid-recording checkpoint for PA_01\nSTDERR:\n{stderr_p1}")
+        hdr = run_multi.inspect_checkpoint_header(ck_p1)
+        self.assertIsNotNone(hdr)
+        assert hdr is not None
+        self.assertEqual(hdr["version"], 2)
+        self.assertEqual(hdr["patient_id"], "PA_01")
+        self.assertGreater(hdr["avg_steps"], 0.0)
+        self.assertLess(hdr["completed_steps"], steps)
+
+        # Phase 2: remove PAUSE and re-run EXACT same command -> automatic resume!
+        pause_file.unlink()
+        res2 = subprocess.run(run_cmd, capture_output=True, text=True, check=True)
+        self.assertIn("already_done=1", res2.stdout)
+        self.assertIn("with_ckpt=1", res2.stdout)
+        self.assertIn("Auto-resume PA_01 from checkpoint", res2.stdout)
+
+        # Every checkpoint cleaned up after completion!
+        self.assertEqual(list((out_run / "_checkpoints").glob("*.ckpt.bin")), [])
+
+        # All 3 patients must match reference bit-for-bit (maps + extended metrics!)
+        for pid in pids:
+            self.assertTrue(
+                np.array_equal(read_ringsegr(out_ref / f"{pid}.responses.bin"),
+                               read_ringsegr(out_run / f"{pid}.responses.bin")),
+                f"Map mismatch for {pid} after auto-resume",
+            )
+            s_ref = json.loads((out_ref / f"{pid}.summary.json").read_text(encoding="utf-8"))
+            s_run = json.loads((out_run / f"{pid}.summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(s_ref["responders"], s_run["responders"], f"Extended metrics mismatch for {pid}")
+
+    def test_08_pause_file_wait_mode_and_cooldown_bit_exact(self) -> None:
+        """PAUSE in wait mode flushes checkpoint, parks at 0% CPU, resumes in RAM on delete, and runs cooldown."""
+        work = self.tmp / "t08"
+        work.mkdir()
+        steps = 2000
+        pids = ["PW_00", "PW_01"]
+        drives = make_diverse_drives(2, steps, seed=808)
+        manifest_path = self._make_manifest(work, pids, drives, steps)
+
+        out_ref = work / "out_ref"
+        subprocess.run(
+            [
+                sys.executable, str(MULTI_DIR / "run_multi.py"),
+                "--manifest", str(manifest_path), "--graph", str(self.graph_path),
+                "--out-dir", str(out_ref), "--build-dir", str(self.build_vec),
+                "--mode", "sequential", "--threads", "4", "--batch-size", "1",
+                "--collect-metrics", "--no-checkpoints", "--quiet-progress",
+            ],
+            check=True, capture_output=True, text=True,
+        )
+
+        out_wait = work / "out_wait"
+        pause_file = out_wait / "PAUSE"
+        cmd = [
+            sys.executable, str(MULTI_DIR / "run_multi.py"),
+            "--manifest", str(manifest_path), "--graph", str(self.graph_path),
+            "--out-dir", str(out_wait), "--build-dir", str(self.build_vec),
+            "--mode", "sequential", "--threads", "1", "--batch-size", "1", "--wave-size", "2",
+            "--collect-metrics", "--progress-every-sec", "1",
+            "--pause-file", str(pause_file), "--pause-mode", "wait",
+            "--cooldown-every-patients", "1", "--cooldown-seconds", "1",
+        ]
+        stderr_lines: list[str] = []
+        created_pause = threading.Event()
+        removed_pause = threading.Event()
+        ckpt_existed_during_pause = [False]
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, encoding="utf-8", errors="replace") as proc:
+            def _drive_wait_pause() -> None:
+                assert proc.stderr is not None
+                try:
+                    for line in proc.stderr:
+                        stderr_lines.append(line)
+                        if "[START 1/2]" in line and not created_pause.is_set():
+                            created_pause.set()
+                            time.sleep(0.15)
+                            pause_file.write_text("pause\n", encoding="utf-8")
+                        elif "[PAUSED]" in line and not removed_pause.is_set():
+                            removed_pause.set()
+                            ckpt_existed_during_pause[0] = (out_wait / "_checkpoints" / "PW_00.ckpt.bin").is_file()
+                            time.sleep(0.5)
+                            pause_file.unlink(missing_ok=True)
+                finally:
+                    pause_file.unlink(missing_ok=True)
+
+            t_err = threading.Thread(target=_drive_wait_pause, daemon=True)
+            t_err.start()
+            _out = proc.stdout.read() if proc.stdout else ""
+            rc = proc.wait(timeout=120)
+            t_err.join(timeout=5)
+        stderr_txt = "".join(stderr_lines)
+
+        self.assertEqual(rc, 0, f"Wait-pause run failed rc={rc}\nSTDERR:\n{stderr_txt}")
+        self.assertTrue(ckpt_existed_during_pause[0], "Checkpoint was not written before parking in wait-pause!")
+        self.assertIn("[PAUSED]", stderr_txt)
+        self.assertIn("[RESUMED]", stderr_txt)
+        self.assertIn("[COOLDOWN]", stderr_txt)
+        self.assertEqual(list((out_wait / "_checkpoints").glob("*.ckpt.bin")), [])
+
+        for pid in pids:
+            self.assertTrue(np.array_equal(read_ringsegr(out_ref / f"{pid}.responses.bin"),
+                                           read_ringsegr(out_wait / f"{pid}.responses.bin")))
+            s_ref = json.loads((out_ref / f"{pid}.summary.json").read_text(encoding="utf-8"))
+            s_got = json.loads((out_wait / f"{pid}.summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(s_ref["responders"], s_got["responders"])
+
+    def test_09_heterogeneous_channel_clocks_bitwise_hashes_after_resume(self) -> None:
+        """Mid-recording pause with divergent per-channel clocks resumes with 0 bitwise phase/amp hash diffs."""
+        work = self.tmp / "t09"
+        work.mkdir()
+        steps = 2200
+        drives = make_diverse_drives(2, steps, seed=909)
+        tsv_full = work / "full.tsv"
+        lines = ["patient_id\tgroup\tdrive_path\tstart_ms\tend_ms"]
+        for i, drv in enumerate(drives):
+            pid = f"HC_{i:02d}"
+            dp = work / f"{pid}.bin"
+            write_ringseeg(dp, drv)
+            lines.append(f"{pid}\tWildtype\t{dp}\t0\t{steps}")
+        tsv_full.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        # Full reference run with bitwise step hashes
+        out_full, h_full = work / "out_full", work / "h_full"
+        self._run_multi(tsv_full, out_full, mode="batch_fused", threads=4, batch_size=2, fuse_k=2, hash_dir=h_full)
+
+        # Trigger mid-recording pause-exit in batch_fused with 1 thread so dead/sparse/dense clocks diverge!
+        ckpt_dir = work / "ckpts"
+        out_p1 = work / "out_p1"
+        pause_file = work / "PAUSE"
+        cmd_p1 = [
+            *self.java_vec, "-Xmx2g", "-XX:-UseFMA", "-cp", str(self.build_vec), "MultiPatientMain",
+            "--graph", str(self.graph_path), "--stimulus", str(self.stim_id),
+            "--batch-tsv", str(tsv_full), "--mode", "batch_fused", "--threads", "1",
+            "--batch-size", "2", "--fuse-k", "2", "--threshold", "0.001", "--min-duration-ms", "5",
+            "--out-dir", str(out_p1), "--checkpoint-dir", str(ckpt_dir),
+            "--pause-file", str(pause_file), "--pause-mode", "exit",
+            "--collect-metrics", "--save-candidate-ids",
+        ]
+        triggered = threading.Event()
+        err_lines: list[str] = []
+        with subprocess.Popen(cmd_p1, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, encoding="utf-8", errors="replace") as proc:
+            def _watch() -> None:
+                assert proc.stderr is not None
+                for ln in proc.stderr:
+                    err_lines.append(ln)
+                    if "[START" in ln and not triggered.is_set():
+                        triggered.set()
+                        time.sleep(0.2)
+                        pause_file.write_text("pause\n", encoding="utf-8")
+
+            tw = threading.Thread(target=_watch, daemon=True)
+            tw.start()
+            _ = proc.stdout.read() if proc.stdout else ""
+            rc = proc.wait(timeout=120)
+            tw.join(timeout=5)
+        self.assertEqual(rc, run_multi.EXIT_PAUSED, f"Expected exit 42; got {rc}\n{''.join(err_lines)}")
+
+        # Inspect RINGSCHK v2 headers: confirm divergent per-channel ticks!
+        ck_hdrs = {}
+        tsv_res_lines = ["patient_id\tgroup\tdrive_path\tstart_ms\tend_ms\tdrive_sha\tckpt"]
+        for i in range(2):
+            pid = f"HC_{i:02d}"
+            dp = work / f"{pid}.bin"
+            ck = ckpt_dir / f"{pid}.ckpt.bin"
+            self.assertTrue(ck.is_file(), f"Missing checkpoint for {pid}")
+            hdr = run_multi.inspect_checkpoint_header(ck)
+            self.assertIsNotNone(hdr)
+            assert hdr is not None
+            self.assertEqual(hdr["version"], 2)
+            # Dead channels reached steps=2200 while active dense channels paused mid-recording!
+            self.assertGreater(len(set(hdr["channel_tick"])), 1, f"Expected heterogeneous channelTick for {pid}: {hdr['channel_tick']}")
+            ck_hdrs[pid] = hdr
+            tsv_res_lines.append(f"{pid}\tWildtype\t{dp}\t0\t{steps}\t\t{ck}")
+        tsv_res = work / "res.tsv"
+        tsv_res.write_text("\n".join(tsv_res_lines) + "\n", encoding="utf-8")
+
+        # Resume in sequential mode and compare EVERY post-resume (t, c) bitwise hash!
+        out_res, h_res = work / "out_res", work / "h_res"
+        self._run_multi(tsv_res, out_res, mode="sequential", threads=4, batch_size=1, fuse_k=1, hash_dir=h_res)
+        for i in range(2):
+            pid = f"HC_{i:02d}"
+            self.assertTrue(np.array_equal(read_ringsegr(out_full / f"{pid}.responses.bin"),
+                                           read_ringsegr(out_res / f"{pid}.responses.bin")))
+            s_full = json.loads((out_full / f"{pid}.summary.json").read_text(encoding="utf-8"))
+            s_res = json.loads((out_res / f"{pid}.summary.json").read_text(encoding="utf-8"))
+            self.assertEqual(s_full["responders"], s_res["responders"])
+            hf = read_hashes_tsv(h_full / f"{pid}.hashes.tsv")
+            hr = read_hashes_tsv(h_res / f"{pid}.hashes.tsv")
+            ch_ticks = ck_hdrs[pid]["channel_tick"]
+            for c in range(28):
+                for t in range(ch_ticks[c], steps):
+                    self.assertEqual(hf[(t, c)], hr[(t, c)], f"Bitwise hash mismatch for {pid} c={c} t={t} (resume from {ch_ticks[c]})")
+
+    def test_10_import_results_strict_vs_maps_only(self) -> None:
+        """import_results.py verifies drive SHA-256, rejects missing metrics in strict mode, and allows explicit override."""
+        work = self.tmp / "t10"
+        work.mkdir()
+        steps = 40
+        pids = ["IM_00", "IM_01"]
+        drives = make_diverse_drives(2, steps, seed=1010)
+        manifest_path = self._make_manifest(work, pids, drives, steps)
+
+        # Produce source directory WITHOUT --collect-metrics (mirrors live_demo)
+        src_dir = work / "src_live_like"
+        subprocess.run(
+            [
+                sys.executable, str(MULTI_DIR / "run_multi.py"),
+                "--manifest", str(manifest_path), "--graph", str(self.graph_path),
+                "--out-dir", str(src_dir), "--build-dir", str(self.build_vec),
+                "--mode", "sequential", "--threads", "2", "--batch-size", "1",
+                "--no-checkpoints", "--quiet-progress",
+            ],
+            check=True, capture_output=True, text=True,
+        )
+
+        # Strict --apply MUST refuse MAPS_ONLY_MISSING_METRICS
+        dest_strict = work / "dest_strict"
+        res_strict = subprocess.run(
+            [
+                sys.executable, str(MULTI_DIR / "import_results.py"),
+                "--manifest", str(manifest_path), "--src-dir", str(src_dir),
+                "--dest-dir", str(dest_strict), "--graph", str(self.graph_path),
+                "--require-candidate-ids", "--apply",
+            ],
+            check=True, capture_output=True, text=True,
+        )
+        rep_strict = json.loads(res_strict.stdout)
+        self.assertEqual(rep_strict["imported_count"], 0)
+        for p in rep_strict["patients"]:
+            self.assertEqual(p["status"], "MAPS_ONLY_MISSING_METRICS")
+            self.assertTrue(p["drive_sha256_verified"])
+
+        # Explicit --apply --allow-missing-metrics imports verified maps cleanly
+        dest_allow = work / "dest_allow"
+        res_allow = subprocess.run(
+            [
+                sys.executable, str(MULTI_DIR / "import_results.py"),
+                "--manifest", str(manifest_path), "--src-dir", str(src_dir),
+                "--dest-dir", str(dest_allow), "--graph", str(self.graph_path),
+                "--require-candidate-ids", "--apply", "--allow-missing-metrics",
+            ],
+            check=True, capture_output=True, text=True,
+        )
+        rep_allow = json.loads(res_allow.stdout)
+        self.assertEqual(rep_allow["imported_count"], 2)
+        man = json.loads(manifest_path.read_text(encoding="utf-8"))
+        # Strict resume check requires metrics -> False; allow-missing-metrics -> True
+        self.assertFalse(run_multi.is_patient_completed(
+            dest_allow, man["patients"][0], expected_steps=steps, expected_warmup=0,
+            expected_threshold=0.001, expected_min_dur=5, require_metrics=True,
+        ))
+        self.assertTrue(run_multi.is_patient_completed(
+            dest_allow, man["patients"][0], expected_steps=steps, expected_warmup=0,
+            expected_threshold=0.001, expected_min_dur=5, require_metrics=False,
+        ))
+
+        # Tampered drive_sha256 MUST be rejected even with --allow-missing-metrics
+        s0 = json.loads((src_dir / "IM_00.summary.json").read_text(encoding="utf-8"))
+        s0["drive_sha256"] = "0" * 64
+        (src_dir / "IM_00.summary.json").write_text(json.dumps(s0), encoding="utf-8")
+        dest_tamp = work / "dest_tamp"
+        res_tamp = subprocess.run(
+            [
+                sys.executable, str(MULTI_DIR / "import_results.py"),
+                "--manifest", str(manifest_path), "--src-dir", str(src_dir),
+                "--dest-dir", str(dest_tamp), "--graph", str(self.graph_path),
+                "--apply", "--allow-missing-metrics",
+            ],
+            check=True, capture_output=True, text=True,
+        )
+        rep_tamp = json.loads(res_tamp.stdout)
+        self.assertEqual(rep_tamp["imported_count"], 1)
+        by_pid = {p["patient_id"]: p for p in rep_tamp["patients"]}
+        self.assertEqual(by_pid["IM_00"]["status"], "MISMATCH")
+        self.assertFalse(by_pid["IM_00"]["drive_sha256_verified"])
 
 
 if __name__ == "__main__":

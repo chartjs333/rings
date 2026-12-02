@@ -18,15 +18,22 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * CLI runner for the RINGS Multi-Patient Java CPU Engine.
  *
  * <p>Supports loading a single shared immutable FlyWire graph once and running multiple patients
  * via either a TSV batch manifest of RINGSEEG drive files ({@code --batch-tsv}) or zero-temp-file
- * in-memory streaming over stdin ({@code --stream-stdin}).
+ * in-memory streaming over stdin ({@code --stream-stdin}), with immediate atomic per-patient saving,
+ * periodic mid-recording {@code RINGSCHK} v2 checkpointing, real-time terminal progress, safe pause
+ * ({@code PAUSE} sentinel or {@code Ctrl+C}), and thermal cooldowns.
  */
 public final class MultiPatientMain {
+    public static final int EXIT_PAUSED = 42;
     private static final int CHANNELS = SharedFlyWireGraph.CHANNELS;
     private static final String[] DEFAULT_CHANNELS = {
             "Fp1", "Fp2", "F3", "F4", "C3", "C4", "P3", "P4",
@@ -38,11 +45,16 @@ public final class MultiPatientMain {
     private static final Set<String> VALUE_OPTS = Set.of(
             "--graph", "--stimulus", "--batch-tsv", "--mode", "--threads", "--batch-size",
             "--fuse-k", "--threshold", "--min-duration-ms", "--warmup-ms", "--jit-warmup-steps",
-            "--out-dir", "--checkpoint-dir", "--stop-after-steps", "--step-hashes-dir",
-            "--telemetry-json", "--live-port", "--live-sample-ms", "--live-max-points", "--repeat"
+            "--out-dir", "--checkpoint-dir", "--checkpoint-every-sec", "--stop-after-steps",
+            "--step-hashes-dir", "--telemetry-json", "--live-port", "--live-sample-ms",
+            "--live-max-points", "--repeat",
+            "--progress-every-sec", "--pause-file", "--stop-file", "--pause-mode",
+            "--cooldown-every-patients", "--cooldown-every-minutes", "--cooldown-seconds",
+            "--cohort-done", "--cohort-total"
     );
     private static final Set<String> FLAG_OPTS = Set.of(
-            "--stream-stdin", "--collect-metrics", "--no-save-maps", "--save-candidate-ids", "--help"
+            "--stream-stdin", "--collect-metrics", "--no-save-maps", "--save-candidate-ids",
+            "--delete-ckpt-on-complete", "--quiet-progress", "--help"
     );
 
     private record JobMeta(
@@ -52,12 +64,18 @@ public final class MultiPatientMain {
     ) {}
 
     public static void main(String[] args) {
+        AtomicBoolean shutdownTriggered = new AtomicBoolean(false);
         try {
-            execute(args);
+            int exitCode = execute(args, shutdownTriggered);
+            if (exitCode != 0 && !shutdownTriggered.get()) {
+                System.exit(exitCode);
+            }
         } catch (Exception e) {
             System.err.println("MultiPatientMain ERROR: " + e);
             e.printStackTrace(System.err);
-            System.exit(1);
+            if (!shutdownTriggered.get()) {
+                System.exit(1);
+            }
         }
     }
 
@@ -76,7 +94,7 @@ public final class MultiPatientMain {
         return m;
     }
 
-    private static void execute(String[] args) throws Exception {
+    private static int execute(String[] args, AtomicBoolean shutdownTriggered) throws Exception {
         Map<String, String> opts = parseOpts(args);
         if (opts.containsKey("--help") || !opts.containsKey("--graph") || !opts.containsKey("--stimulus")) {
             System.out.println("""
@@ -87,11 +105,15 @@ public final class MultiPatientMain {
                         [--threshold 0.001] [--min-duration-ms 5] [--warmup-ms 0]
                         [--jit-warmup-steps 0] [--collect-metrics] [--save-candidate-ids]
                         [--out-dir DIR] [--no-save-maps]
-                        [--checkpoint-dir DIR] [--stop-after-steps K]
+                        [--checkpoint-dir DIR] [--checkpoint-every-sec 0] [--delete-ckpt-on-complete]
+                        [--stop-after-steps K] [--progress-every-sec 5] [--quiet-progress]
+                        [--pause-file PATH] [--stop-file PATH] [--pause-mode wait|exit]
+                        [--cooldown-every-patients 0] [--cooldown-every-minutes 0] [--cooldown-seconds 0]
+                        [--cohort-done 0] [--cohort-total 0]
                         [--step-hashes-dir DIR] [--telemetry-json PATH]
                         [--live-port PORT] [--live-sample-ms 5] [--repeat 1]
                     """);
-            return;
+            return 0;
         }
 
         Path graphPath = Path.of(opts.get("--graph"));
@@ -110,8 +132,20 @@ public final class MultiPatientMain {
         boolean collectMetrics = opts.containsKey("--collect-metrics");
         boolean saveCandidateIds = opts.containsKey("--save-candidate-ids");
         boolean noSaveMaps = opts.containsKey("--no-save-maps");
+        boolean deleteCkptOnComplete = opts.containsKey("--delete-ckpt-on-complete");
+        boolean quietProgress = opts.containsKey("--quiet-progress");
         Path outDir = opts.containsKey("--out-dir") ? Path.of(opts.get("--out-dir")) : null;
         Path ckptDir = opts.containsKey("--checkpoint-dir") ? Path.of(opts.get("--checkpoint-dir")) : null;
+        long ckptEverySec = Long.parseLong(opts.getOrDefault("--checkpoint-every-sec", "0"));
+        long progressEverySec = quietProgress ? 0L : Long.parseLong(opts.getOrDefault("--progress-every-sec", "5"));
+        Path pauseFile = opts.containsKey("--pause-file") ? Path.of(opts.get("--pause-file")) : null;
+        Path stopFile = opts.containsKey("--stop-file") ? Path.of(opts.get("--stop-file")) : null;
+        String pauseMode = opts.getOrDefault("--pause-mode", "wait");
+        int cooldownEveryPatients = Integer.parseInt(opts.getOrDefault("--cooldown-every-patients", "0"));
+        int cooldownEveryMinutes = Integer.parseInt(opts.getOrDefault("--cooldown-every-minutes", "0"));
+        int cooldownSeconds = Integer.parseInt(opts.getOrDefault("--cooldown-seconds", "0"));
+        int cohortDoneBase = Integer.parseInt(opts.getOrDefault("--cohort-done", "0"));
+        int cohortTotalOpt = Integer.parseInt(opts.getOrDefault("--cohort-total", "0"));
         int stopAfterSteps = Integer.parseInt(opts.getOrDefault("--stop-after-steps", "0"));
         Path hashDir = opts.containsKey("--step-hashes-dir") ? Path.of(opts.get("--step-hashes-dir")) : null;
         Path telemetryPath = opts.containsKey("--telemetry-json") ? Path.of(opts.get("--telemetry-json")) : null;
@@ -134,6 +168,7 @@ public final class MultiPatientMain {
         } else {
             throw new IllegalArgumentException("Specify either --batch-tsv or --stream-stdin");
         }
+        int cohortTotal = cohortTotalOpt > 0 ? cohortTotalOpt : (cohortDoneBase + jobs.length);
 
         // 3. Optional JIT warmup before timed measurement
         double jitWarmupSec = 0.0;
@@ -191,51 +226,150 @@ public final class MultiPatientMain {
             };
         }
 
-        // 6. Execute (optionally repeated for benchmark statistics)
+        // 6. Runtime controls: immediate atomic save, periodic RINGSCHK v2 checkpointing, live progress,
+        //    safe PAUSE / Ctrl+C handling, and thermal cooldowns
+        if (outDir != null && !noSaveMaps) Files.createDirectories(outDir);
+        if (ckptDir != null) Files.createDirectories(ckptDir);
+
+        final AtomicBoolean stopRequested = new AtomicBoolean(false);
+        final AtomicBoolean engineFinished = new AtomicBoolean(false);
+        final CountDownLatch safeStopLatch = new CountDownLatch(1);
+        Thread shutdownHook = new Thread(() -> {
+            if (!engineFinished.get()) {
+                shutdownTriggered.set(true);
+                stopRequested.set(true);
+                System.err.println("\n[STOP] Interrupt received - finishing current step and saving exact checkpoint...");
+                System.err.flush();
+                try {
+                    safeStopLatch.await(45, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                }
+            }
+        }, "rings-graceful-shutdown");
+        Runtime.getRuntime().addShutdownHook(shutdownHook);
+
+        final long sessionT0 = System.nanoTime();
+        final AtomicInteger savedInSession = new AtomicInteger(0);
+        final boolean[] alreadySaved = new boolean[jobs.length];
+
+        MultiPatientEngine.PatientCompletionListener completionListener = (oc) -> {
+            int i = oc.patientIndex();
+            JobMeta jm = metas.get(i);
+            MultiPatientEngine.PatientJob job = jobs[i];
+            int targetStep = (stopAfterSteps > 0) ? Math.min(job.steps(), stopAfterSteps) : job.steps();
+            int scored = Math.max(0, targetStep - warmup);
+            if (outDir != null && !noSaveMaps) {
+                Path mapFile = outDir.resolve(oc.patientId() + ".responses.bin");
+                PatientScorer.writeResponseMap(mapFile, oc.qualifiedFlags(), scored, minimum, threshold);
+                Path sumFile = outDir.resolve(oc.patientId() + ".summary.json");
+                writePatientSummaryJson(sumFile, jm, job, oc, saveCandidateIds);
+            }
+            boolean cleanedCkpt = false;
+            if (ckptDir != null) {
+                Path ckFile = ckptDir.resolve(oc.patientId() + ".ckpt.bin");
+                if (deleteCkptOnComplete && stopAfterSteps <= 0) {
+                    cleanedCkpt = Files.deleteIfExists(ckFile);
+                    Files.deleteIfExists(ckptDir.resolve(oc.patientId() + ".ckpt.bin.tmp"));
+                } else if (oc.finalCheckpoint() != null) {
+                    CheckpointIO.write(ckFile, oc.finalCheckpoint());
+                }
+            }
+            alreadySaved[i] = true;
+            int doneSess = savedInSession.incrementAndGet();
+            if (!quietProgress) {
+                int doneAll = cohortDoneBase + doneSess;
+                double sessionElSec = (System.nanoTime() - sessionT0) * 1e-9;
+                int remAll = Math.max(0, cohortTotal - doneAll);
+                double avgSecPerPat = sessionElSec / doneSess;
+                double etaCohortSec = remAll * avgSecPerPat;
+                int nResp = oc.scorer().collectResponderDetails().length;
+                int nCand = oc.scorer().bounds.unionCandidateCount();
+                System.err.printf(Locale.ROOT,
+                        "[SAVED %d/%d] %s (%s) responders=%d candidates=%d compute=%s%s | session=%s | cohort_ETA=%s%n",
+                        doneAll, cohortTotal, oc.patientId(), oc.group(), nResp, nCand,
+                        fmtDur(oc.computeSeconds()),
+                        cleanedCkpt ? " | ckpt cleaned" : "",
+                        fmtDur(sessionElSec),
+                        remAll > 0 ? fmtDur(etaCohortSec) : "0s");
+                System.err.flush();
+            }
+        };
+
+        MultiPatientEngine.CheckpointListener checkpointListener = (ckptDir != null) ? (ck, reason) -> {
+            long t0 = System.nanoTime();
+            Path ckFile = ckptDir.resolve(ck.patientId + ".ckpt.bin");
+            CheckpointIO.write(ckFile, ck);
+            double wrSec = (System.nanoTime() - t0) * 1e-9;
+            if (!quietProgress) {
+                double pct = ck.totalSteps > 0 ? (100.0 * ck.averageCompletedSteps() / ck.totalSteps) : 0.0;
+                double mb = Files.exists(ckFile) ? (Files.size(ckFile) / 1048576.0) : (ck.estimatedBytes() / 1048576.0);
+                System.err.printf(Locale.ROOT,
+                        "[CKPT %s] %s min=%d/avg=%.0f/max=%d / %d ms (%.1f%%, %.1f MB in %.2fs) -> %s%n",
+                        reason, ck.patientId, ck.completedSteps, ck.averageCompletedSteps(), ck.maxCompletedSteps(),
+                        ck.totalSteps, pct, mb, wrSec, ckFile.getFileName());
+                System.err.flush();
+            }
+        } : null;
+
+        MultiPatientEngine.ProgressListener progressListener = (!quietProgress && progressEverySec > 0) ? (snap) -> {
+            double pct = snap.totalMs() > 0 ? (100.0 * snap.avgMs() / snap.totalMs()) : 0.0;
+            String etaStr = snap.etaSec() >= 0.0 ? fmtDur(snap.etaSec()) : "?";
+            System.err.printf(Locale.ROOT,
+                    "[PROGRESS %d/%d] %s | %.0f/%d ms (%.1f%%, min=%d max=%d, actCh=%d/%d) | elapsed=%s | speed=%.4f pat-s/s | ETA=%s | heap=%.0f MB%n",
+                    snap.cohortDone(), snap.cohortTotal(), snap.label(),
+                    snap.avgMs(), snap.totalMs(), pct, snap.minMs(), snap.maxMs(),
+                    snap.activeChannels(), snap.totalChannels(),
+                    fmtDur(snap.elapsedSec()), snap.speedPatSecPerSec(), etaStr, snap.usedHeapMb());
+            System.err.flush();
+        } : null;
+
+        MultiPatientEngine.StatusListener statusListener = (!quietProgress) ? (msg) -> {
+            System.err.println(msg);
+            System.err.flush();
+        } : null;
+
+        // 7. Execute (optionally repeated for benchmark statistics)
         MultiPatientEngine.BatchResult lastResult = null;
         List<MultiPatientEngine.EngineTelemetry> allRuns = new ArrayList<>(repeat);
+        boolean exportFinalCkpt = (ckptDir != null) && (!deleteCkptOnComplete || stopAfterSteps > 0);
         try {
-            boolean exportCkpt = ckptDir != null;
             for (int r = 0; r < repeat; r++) {
+                boolean isFinalRepeat = (r == repeat - 1);
+                MultiPatientEngine.RuntimeControls controls = isFinalRepeat
+                        ? new MultiPatientEngine.RuntimeControls(
+                                stopRequested, pauseFile, stopFile, pauseMode,
+                                ckptEverySec, progressEverySec,
+                                cooldownEveryPatients, cooldownEveryMinutes, cooldownSeconds,
+                                cohortDoneBase, cohortTotal,
+                                completionListener, checkpointListener, progressListener, statusListener)
+                        : null;
                 MultiPatientEngine.RunConfig cfg = new MultiPatientEngine.RunConfig(
-                        mode, threads, batchSize, fuseK, collectMetrics, exportCkpt,
-                        stopAfterSteps, liveViz, (r == repeat - 1) ? hashObs : null);
+                        mode, threads, batchSize, fuseK, collectMetrics,
+                        isFinalRepeat && exportFinalCkpt,
+                        stopAfterSteps, liveViz, isFinalRepeat ? hashObs : null, controls);
                 lastResult = engine.runBatch(jobs, cfg);
                 allRuns.add(lastResult.telemetry());
+                if (lastResult.paused()) break;
             }
             if (liveViz != null) liveViz.markFinished();
         } finally {
             if (liveViz != null) liveViz.close();
-        }
-
-        // 7. Save compact per-patient outputs (maps + bounds + extended metrics)
-        if (outDir != null && !noSaveMaps && lastResult != null) {
-            Files.createDirectories(outDir);
-            for (int i = 0; i < jobs.length; i++) {
-                MultiPatientEngine.PatientOutcome oc = lastResult.outcomes()[i];
-                JobMeta jm = metas.get(i);
-                int scored = Math.max(0, ((stopAfterSteps > 0) ? Math.min(jobs[i].steps(), stopAfterSteps) : jobs[i].steps()) - warmup);
-                Path mapFile = outDir.resolve(oc.patientId() + ".responses.bin");
-                PatientScorer.writeResponseMap(mapFile, oc.qualifiedFlags(), scored, minimum, threshold);
-                Path sumFile = outDir.resolve(oc.patientId() + ".summary.json");
-                writePatientSummaryJson(sumFile, jm, jobs[i], oc, saveCandidateIds);
-            }
-        }
-
-        // 8. Save checkpoints if requested (with pre-write disk-space verification!)
-        if (ckptDir != null && lastResult != null) {
-            Files.createDirectories(ckptDir);
-            for (int i = 0; i < jobs.length; i++) {
-                CheckpointIO.PatientCheckpoint ck = lastResult.outcomes()[i].finalCheckpoint();
-                if (ck != null) {
-                    CheckpointIO.write(ckptDir.resolve(ck.patientId + ".ckpt.bin"), ck);
+            engineFinished.set(true);
+            safeStopLatch.countDown();
+            if (!shutdownTriggered.get()) {
+                try {
+                    Runtime.getRuntime().removeShutdownHook(shutdownHook);
+                } catch (IllegalStateException ignored) {
                 }
             }
         }
 
-        // 9. Save step hashes if requested
-        if (hashDir != null && outHashes != null) {
+        boolean paused = lastResult != null && lastResult.paused();
+
+        // 8. Save step hashes if requested (for completed patients)
+        if (hashDir != null && outHashes != null && lastResult != null) {
             for (int i = 0; i < jobs.length; i++) {
+                if (lastResult.outcomes()[i] == null) continue;
                 Path hf = hashDir.resolve(jobs[i].patientId() + ".hashes.tsv");
                 try (BufferedWriter bw = Files.newBufferedWriter(hf, StandardCharsets.UTF_8)) {
                     bw.write("step\tchannel\tout_hash\tphase_hash\tsum\tmax\tnnz\n");
@@ -251,8 +385,8 @@ public final class MultiPatientMain {
             }
         }
 
-        // 10. Emit structured telemetry JSON
-        String telJson = formatTelemetryJson(allRuns, jitWarmupSec, graph);
+        // 9. Emit structured telemetry JSON
+        String telJson = formatTelemetryJson(allRuns, jitWarmupSec, graph, paused);
         if (telemetryPath != null) {
             if (telemetryPath.getParent() != null) Files.createDirectories(telemetryPath.getParent());
             Path tmp = telemetryPath.resolveSibling(telemetryPath.getFileName().toString() + ".tmp");
@@ -260,6 +394,23 @@ public final class MultiPatientMain {
             Files.move(tmp, telemetryPath, StandardCopyOption.REPLACE_EXISTING);
         }
         System.out.println(telJson);
+        System.out.flush();
+        if (paused && !quietProgress) {
+            System.err.println("[PAUSED] Safe stop complete. Re-run the same command to automatically resume from saved checkpoint(s).");
+            System.err.flush();
+        }
+        return paused ? EXIT_PAUSED : 0;
+    }
+
+    private static String fmtDur(double sec) {
+        if (!Double.isFinite(sec) || sec < 0.0) return "?";
+        long s = Math.round(sec);
+        long h = s / 3600;
+        long m = (s % 3600) / 60;
+        long r = s % 60;
+        if (h > 0) return String.format(Locale.ROOT, "%dh%02dm%02ds", h, m, r);
+        if (m > 0) return String.format(Locale.ROOT, "%dm%02ds", m, r);
+        return String.format(Locale.ROOT, "%.1fs", sec);
     }
 
     private static MultiPatientEngine.PatientJob[] readJobsFromTsv(
@@ -463,7 +614,8 @@ public final class MultiPatientMain {
     }
 
     private static String formatTelemetryJson(List<MultiPatientEngine.EngineTelemetry> runs,
-                                              double jitWarmupSec, SharedFlyWireGraph graph) {
+                                              double jitWarmupSec, SharedFlyWireGraph graph,
+                                              boolean paused) {
         MultiPatientEngine.EngineTelemetry last = runs.get(runs.size() - 1);
         double[] tps = new double[runs.size()];
         double[] walls = new double[runs.size()];
@@ -480,6 +632,7 @@ public final class MultiPatientMain {
         sb.append("{\n");
         sb.append("  \"mode\": \"").append(esc(last.mode())).append("\",\n");
         sb.append("  \"kernel\": \"").append(esc(last.kernelName())).append("\",\n");
+        sb.append("  \"paused\": ").append(paused).append(",\n");
         sb.append("  \"nodes\": ").append(graph.nodes).append(",\n");
         sb.append("  \"edges\": ").append(graph.totalEdges).append(",\n");
         sb.append("  \"tiles\": ").append(graph.tiledMode ? graph.tiles.length : 0).append(",\n");

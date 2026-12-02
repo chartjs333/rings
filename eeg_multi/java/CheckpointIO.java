@@ -8,26 +8,32 @@ import java.nio.file.FileStore;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.Arrays;
 
 /**
- * Exact mid-recording binary state checkpoint/resume ({@code RINGSCHK}) with explicit
+ * Exact mid-recording binary state checkpoint/resume ({@code RINGSCHK} v2) with explicit
  * pre-write free-disk-space verification.
  *
- * <p>Stores dynamic state in canonical {@code (origNode, origChannel)} order so a simulation
- * checkpointed in any mode ({@code sequential}, {@code parallel_shared}, {@code batch_fused})
- * can be resumed bit-identically in the same or any other mode.
+ * <p>Stores dynamic state in canonical {@code (origNode, origChannel)} order along with exact
+ * per-channel clocks {@code channelTick[28]}, so an active simulation with independent channel
+ * clocks can be checkpointed at any step boundary (periodically or on safe pause / Ctrl+C) and
+ * resumed 100% bit-identically in the same or any other execution mode.
  */
 public final class CheckpointIO {
     private static final byte[] MAGIC = "RINGSCHK".getBytes(StandardCharsets.US_ASCII);
-    private static final int VERSION = 1;
+    private static final int VERSION_1 = 1;
+    private static final int VERSION_2 = 2;
     private static final long MIN_FREE_MARGIN_BYTES = 256L * 1024L * 1024L;
 
-    /** Canonical per-patient dynamic + scoring state at an exact synchronized millisecond {@code completedSteps}. */
+    /** Canonical per-patient dynamic + scoring state at exact per-channel ticks {@code channelTick[28]}. */
     public static final class PatientCheckpoint {
         public final String patientId;
         public final String group;
         public final int nodes;
+        /** Minimum completed tick across all 28 channels (for display/legacy compatibility). */
         public final int completedSteps;
+        /** Exact completed tick per original channel {@code 0..27}. */
+        public final int[] channelTick;
         public final int totalSteps;
         public final int warmup;
         public final double threshold;
@@ -43,8 +49,7 @@ public final class CheckpointIO {
         public final int[] sleepTick;
         public final byte[] nodeState; // 0 = unmaterialized, 1 = awake, 2 = sleeping
 
-        // Per-candidate scoring state (indexed by origNode * 28 + origCh only for active/nonzero candidates,
-        // or stored densely per candidate index matching PatientBounds)
+        // Per-candidate scoring state
         public final int numCandidates;
         public final int[] candToOrig;
         public final int[] streak;
@@ -55,7 +60,7 @@ public final class CheckpointIO {
         public final double[] maxOutputAmp;
 
         public PatientCheckpoint(String patientId, String group, int nodes, int completedSteps,
-                                 int totalSteps, int warmup, double threshold, int minimum,
+                                 int[] channelTick, int totalSteps, int warmup, double threshold, int minimum,
                                  boolean collectMetrics, String driveSha256,
                                  double[] sharedPhase, double[] phase, double[] prevOutput,
                                  int[] sleepTick, byte[] nodeState,
@@ -66,7 +71,12 @@ public final class CheckpointIO {
             this.patientId = patientId;
             this.group = group;
             this.nodes = nodes;
-            this.completedSteps = completedSteps;
+            this.channelTick = channelTick != null ? channelTick : uniformTicks(completedSteps);
+            int minT = this.channelTick[0];
+            for (int c = 1; c < SharedFlyWireGraph.CHANNELS; c++) {
+                if (this.channelTick[c] < minT) minT = this.channelTick[c];
+            }
+            this.completedSteps = minT;
             this.totalSteps = totalSteps;
             this.warmup = warmup;
             this.threshold = threshold;
@@ -88,9 +98,27 @@ public final class CheckpointIO {
             this.maxOutputAmp = maxOutputAmp;
         }
 
+        private static int[] uniformTicks(int steps) {
+            int[] arr = new int[SharedFlyWireGraph.CHANNELS];
+            Arrays.fill(arr, steps);
+            return arr;
+        }
+
+        public double averageCompletedSteps() {
+            long sum = 0L;
+            for (int t : channelTick) sum += t;
+            return (double) sum / SharedFlyWireGraph.CHANNELS;
+        }
+
+        public int maxCompletedSteps() {
+            int m = channelTick[0];
+            for (int c = 1; c < SharedFlyWireGraph.CHANNELS; c++) if (channelTick[c] > m) m = channelTick[c];
+            return m;
+        }
+
         public long estimatedBytes() {
             long perNodeCh = (long) nodes * SharedFlyWireGraph.CHANNELS;
-            long base = 128L + perNodeCh * (8 + 8 + 4 + 1);
+            long base = 256L + perNodeCh * (8 + 8 + 4 + 1);
             long cand = (long) numCandidates * (4L + SharedFlyWireGraph.CHANNELS * (4 + 1 + (collectMetrics ? 20 : 0)));
             return base + cand;
         }
@@ -103,11 +131,12 @@ public final class CheckpointIO {
         Path probe = (parent != null && Files.exists(parent)) ? parent : Path.of(".").toAbsolutePath();
         FileStore store = Files.getFileStore(probe);
         long usable = store.getUsableSpace();
-        long required = bytesNeeded + MIN_FREE_MARGIN_BYTES;
+        long margin = (bytesNeeded < (16L << 20)) ? Math.max(16L << 20, bytesNeeded * 2L) : MIN_FREE_MARGIN_BYTES;
+        long required = bytesNeeded + margin;
         if (usable < required) {
             throw new IOException(String.format(
-                    "Insufficient free disk space on %s for checkpoint %s: need %.1f MB (+256 MB margin), available %.1f MB",
-                    store.name(), targetFile, bytesNeeded / 1048576.0, usable / 1048576.0));
+                    "Insufficient free disk space on %s for %s: need %.1f MB (+%.0f MB margin), available %.1f MB",
+                    store.name(), targetFile, bytesNeeded / 1048576.0, margin / 1048576.0, usable / 1048576.0));
         }
     }
 
@@ -116,12 +145,13 @@ public final class CheckpointIO {
         Path tmp = file.resolveSibling(file.getFileName().toString() + ".tmp");
         try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(Files.newOutputStream(tmp), 256 * 1024))) {
             out.write(MAGIC);
-            out.writeInt(VERSION);
+            out.writeInt(VERSION_2);
             out.writeUTF(ckpt.patientId);
             out.writeUTF(ckpt.group);
             out.writeUTF(ckpt.driveSha256 != null ? ckpt.driveSha256 : "");
             out.writeInt(ckpt.nodes);
             out.writeInt(ckpt.completedSteps);
+            for (int c = 0; c < SharedFlyWireGraph.CHANNELS; c++) out.writeInt(ckpt.channelTick[c]);
             out.writeInt(ckpt.totalSteps);
             out.writeInt(ckpt.warmup);
             out.writeDouble(ckpt.threshold);
@@ -154,16 +184,24 @@ public final class CheckpointIO {
         try (DataInputStream in = new DataInputStream(new BufferedInputStream(Files.newInputStream(file), 256 * 1024))) {
             byte[] magic = new byte[8];
             in.readFully(magic);
-            if (!java.util.Arrays.equals(magic, MAGIC)) {
+            if (!Arrays.equals(magic, MAGIC)) {
                 throw new IOException("Invalid checkpoint magic in " + file);
             }
             int ver = in.readInt();
-            if (ver != VERSION) throw new IOException("Unsupported checkpoint version: " + ver);
+            if (ver != VERSION_1 && ver != VERSION_2) {
+                throw new IOException("Unsupported checkpoint version: " + ver);
+            }
             String patientId = in.readUTF();
             String group = in.readUTF();
             String driveSha = in.readUTF();
             int nodes = in.readInt();
             int completedSteps = in.readInt();
+            int[] channelTick = new int[SharedFlyWireGraph.CHANNELS];
+            if (ver >= VERSION_2) {
+                for (int c = 0; c < SharedFlyWireGraph.CHANNELS; c++) channelTick[c] = in.readInt();
+            } else {
+                Arrays.fill(channelTick, completedSteps);
+            }
             int totalSteps = in.readInt();
             int warmup = in.readInt();
             double threshold = in.readDouble();
@@ -204,9 +242,27 @@ public final class CheckpointIO {
                 for (int i = 0; i < cLen; i++) maxAmp[i] = in.readDouble();
             }
             return new PatientCheckpoint(
-                    patientId, group, nodes, completedSteps, totalSteps, warmup, threshold, minimum,
+                    patientId, group, nodes, completedSteps, channelTick, totalSteps, warmup, threshold, minimum,
                     collectMetrics, driveSha, sharedPhase, phase, prevOutput, sleepTick, nodeState,
                     numCand, candToOrig, streak, qualified, firstMs, episodes, totalDur, maxAmp);
         }
+    }
+
+    /** Returns true iff {@code ck} strictly matches the job's graph, drive SHA-256, and scoring settings. */
+    public static boolean isCompatible(PatientCheckpoint ck, int nodes, String patientId, String driveSha256,
+                                       int totalSteps, int warmup, double threshold, int minimum,
+                                       boolean collectMetrics) {
+        if (ck == null) return false;
+        if (ck.nodes != nodes) return false;
+        if (!ck.patientId.equals(patientId)) return false;
+        if (driveSha256 != null && !driveSha256.isEmpty() && !ck.driveSha256.isEmpty()
+                && !ck.driveSha256.equalsIgnoreCase(driveSha256)) {
+            return false;
+        }
+        return ck.totalSteps == totalSteps
+                && ck.warmup == warmup
+                && Double.doubleToRawLongBits(ck.threshold) == Double.doubleToRawLongBits(threshold)
+                && ck.minimum == minimum
+                && ck.collectMetrics == collectMetrics;
     }
 }
