@@ -280,6 +280,132 @@ class RunnerIntegrationTests(unittest.TestCase):
         self.assertTrue((self._result_dir("completion-boundary", self.patient_ids[0]) / "COMPLETE.json").is_file(),
                         "a fully computed patient must be committed even when a pause gate closes")
 
+    def test_ongoing_thermal_pause_services_periodic_and_manual_pause_checkpoints(self):
+        class ControlledWatchdog:
+            def __init__(self):
+                self.ready_event = threading.Event()
+                self.ready_event.set()
+                self.paused = False
+                self.reason = "synthetic thermal cooldown"
+
+            @property
+            def status(self):
+                return {"running": True, "error": None, "gpu": None, "cpu": None}
+
+            def start(self):
+                return self
+
+            def close(self):
+                pass
+
+        # Baseline for bit-exact result verification
+        self.assertEqual(self._main("pause-baseline"), 0)
+
+        # Scenario 1: periodic checkpoint timer expires DURING an ongoing thermal wait-pause.
+        wd1 = ControlledWatchdog()
+        entered_pause1 = threading.Event()
+        actual_run = run.Engine.run
+        ticks_ran1 = [0]
+
+        def run_then_thermal_pause1(engine, drive, enabled=None):
+            done = actual_run(engine, drive, enabled)
+            ticks_ran1[0] += done
+            if ticks_ran1[0] == 8:
+                wd1.paused = True
+                entered_pause1.set()
+            return done
+
+        observed1 = {"periodic_seen_while_paused": False, "saved_ticks": None}
+        ckpt_dir1 = self.root / "pause-periodic" / "_checkpoints" / patient_key(self.patient_ids[0])
+
+        def driver1():
+            if not entered_pause1.wait(timeout=5.0):
+                return
+            deadline = time.perf_counter() + 4.0
+            while time.perf_counter() < deadline:
+                if ckpt_dir1.exists():
+                    try:
+                        snap = PatientCheckpointStore(ckpt_dir1).load_latest()
+                    except Exception:
+                        snap = None
+                    if snap is not None and int(snap.channel_tick[0]) == 8:
+                        observed1["periodic_seen_while_paused"] = True
+                        observed1["saved_ticks"] = snap.channel_tick.tolist()
+                        break
+                time.sleep(0.05)
+            wd1.paused = False
+
+        t1 = threading.Thread(target=driver1, daemon=True)
+        t1.start()
+        with mock.patch.object(run, "ThermalWatchdog", return_value=wd1), \
+                mock.patch.object(run.Engine, "run", new=run_then_thermal_pause1):
+            code1 = self._main("pause-periodic", "--chunk-steps", "8",
+                               "--checkpoint-every-sec", "0.3", "--pause-mode", "wait")
+        t1.join(timeout=5.0)
+        self.assertEqual(code1, 0)
+        self.assertTrue(observed1["periodic_seen_while_paused"],
+                        "periodic checkpoint must fire while waiting inside an ongoing thermal pause")
+        self._assert_results_equal("pause-baseline", "pause-periodic")
+
+        # Scenario 2: manual PAUSE file appears DURING an already-active thermal wait-pause
+        # (with periodic interval disabled / very large).
+        wd2 = ControlledWatchdog()
+        entered_pause2 = threading.Event()
+        ticks_ran2 = [0]
+
+        def run_then_thermal_pause2(engine, drive, enabled=None):
+            done = actual_run(engine, drive, enabled)
+            ticks_ran2[0] += done
+            if ticks_ran2[0] == 8:
+                wd2.paused = True
+                entered_pause2.set()
+            return done
+
+        out2 = self.root / "pause-manual"
+        pause_file2 = out2 / "PAUSE"
+        ckpt_dir2 = out2 / "_checkpoints" / patient_key(self.patient_ids[0])
+        observed2 = {"pre_manual_exists": None, "manual_forced_seen": False}
+
+        def driver2():
+            if not entered_pause2.wait(timeout=5.0):
+                return
+            time.sleep(0.25)
+            observed2["pre_manual_exists"] = ckpt_dir2.exists() and bool(list(ckpt_dir2.glob("gen-*")))
+            pause_file2.write_text("pause\n", encoding="utf-8")
+            deadline = time.perf_counter() + 4.0
+            while time.perf_counter() < deadline:
+                if ckpt_dir2.exists():
+                    try:
+                        snap = PatientCheckpointStore(ckpt_dir2).load_latest()
+                    except Exception:
+                        snap = None
+                    if snap is not None and int(snap.channel_tick[0]) == 8:
+                        observed2["manual_forced_seen"] = True
+                        break
+                time.sleep(0.05)
+            if pause_file2.exists():
+                pause_file2.unlink()
+            wd2.paused = False
+
+        t2 = threading.Thread(target=driver2, daemon=True)
+        t2.start()
+        with mock.patch.object(run, "ThermalWatchdog", return_value=wd2), \
+                mock.patch.object(run.Engine, "run", new=run_then_thermal_pause2):
+            code2 = self._main("pause-manual", "--chunk-steps", "8",
+                               "--checkpoint-every-sec", "3600", "--pause-mode", "wait")
+        t2.join(timeout=5.0)
+        self.assertEqual(code2, 0)
+        self.assertFalse(observed2["pre_manual_exists"],
+                         "thermal wait-pause alone should not force a checkpoint before timer/manual PAUSE")
+        self.assertTrue(observed2["manual_forced_seen"],
+                        "manual PAUSE appearing mid-thermal-pause must trigger an immediate forced checkpoint")
+        self._assert_results_equal("pause-baseline", "pause-manual")
+        report = json.loads((out2 / "run_report.json").read_text(encoding="utf-8"))
+        batch_rep = report["batches"][0]
+        self.assertEqual(batch_rep["chunk_steps"], 8)
+        self.assertGreater(batch_rep["engine_calls"], 0)
+        self.assertGreaterEqual(batch_rep["max_engine_call_seconds"], batch_rep["avg_engine_call_seconds"])
+
 
 if __name__ == "__main__":
     unittest.main()

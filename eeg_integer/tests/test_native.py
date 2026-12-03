@@ -434,6 +434,104 @@ class NativeCudaTests(unittest.TestCase):
             gpu.run(np.zeros((1, 2, 2), dtype="<i8"))
             self.assertEqual(gpu.export_patient(0)[0].tolist(), [2, 2])
 
+    def test_cuda_overflow_continuation_matches_cpu_all_fields_v1_and_v2(self) -> None:
+        # Multi-node graph with self-loop on stimulus (node 0) to trigger clean
+        # overflow on a chosen tick plus downstream/recurrent edges to prove
+        # slab_active and act_bits survive a multi-step overflow on BOTH odd and
+        # even ticks across 2 slabs (56 lanes).
+        for version in (1, 2):
+            v2 = version == 2
+            profile = Profile.v2(48, 54, "0.001", 3, 0) if v2 else Profile(24, 24, "0.001", 3, 0)
+            w_one = 1 << profile.weight_frac_bits
+            w_half = w_one // 2
+            w_qtr = w_one // 4
+            rows = [
+                [(0, w_one)],                     # node 0 (stimulus): self-loop
+                [(0, w_half), (5, w_qtr)],        # node 1: downstream + recurrent
+                [(0, w_half), (1, w_half)],       # node 2
+                [(1, w_half), (2, -w_qtr)],       # node 3
+                [(2, w_half), (3, w_half)],       # node 4
+                [(3, w_half), (4, w_half)],       # node 5
+                [(0, w_qtr), (4, w_half)],        # node 6
+                [(5, w_half), (6, w_half)],       # node 7
+            ]
+            graph = graph_from_rows(rows, v2=v2)
+            dtype = np.int64 if v2 else np.int32
+            max_val = I64_MAX if v2 else I32_MAX
+            unit = 1 << (profile.amp_frac_bits - 4)  # 0.0625
+            rng = np.random.default_rng(1234 + version)
+
+            def assert_cpu_gpu_equal(cpu_eng: Engine, gpu_eng: Engine, n_patients: int) -> None:
+                for p in range(n_patients):
+                    ct, cf = cpu_eng.export_patient_fields(p)
+                    gt, gf = gpu_eng.export_patient_fields(p)
+                    np.testing.assert_array_equal(gt, ct)
+                    for name in cf:
+                        np.testing.assert_array_equal(gf[name], cf[name], err_msg=f"v{version} p={p} {name}")
+
+            # Case A: overflow on odd tick (t=1) inside a 5-step call (t=2..4 follow error).
+            drive_a = rng.integers(unit // 2, unit * 2, size=(5, 2, 28), dtype=dtype)
+            drive_a[0, 0, 0] = max_val
+            drive_a[1, 0, 0] = max_val
+            follow_a = np.zeros((16, 2, 28), dtype=dtype)
+            follow_a[3:] = rng.integers(-unit, unit * 2, size=(13, 2, 28), dtype=dtype)
+
+            with Engine(graph, profile, patients=2, channels=28, backend="cpu") as cpu, \
+                 Engine(graph, profile, patients=2, channels=28, backend="cuda") as gpu:
+                with self.assertRaises(NativeError) as c_err:
+                    cpu.run(drive_a)
+                with self.assertRaises(NativeError) as g_err:
+                    gpu.run(drive_a)
+                self.assertEqual(g_err.exception.status, 3)
+                self.assertEqual(c_err.exception.status, 3)
+                self.assertEqual(g_err.exception.completed_steps, 1)
+                self.assertEqual(c_err.exception.completed_steps, 1)
+                assert_cpu_gpu_equal(cpu, gpu, 2)
+
+                # Continue on the SAME handles; first 3 ticks have zero external drive
+                # so downstream nodes only activate if slab_active survived the overflow.
+                cpu.run(follow_a)
+                gpu.run(follow_a)
+                assert_cpu_gpu_equal(cpu, gpu, 2)
+                for p in range(2):
+                    gt, gf = gpu.export_patient_fields(p)
+                    self.assertTrue(np.all(gt == 17))
+                    self.assertGreater(int(gf["max_amp"][:, 1:].max()), 0,
+                                       f"v{version} downstream nodes must receive propagated activity after overflow")
+
+            # Case B: overflow on even tick (t=0) inside a 4-step call after 2 valid ticks
+            # (so h.parity == 0 and t=1 would have clobbered slab_active[0] before the fix).
+            warmup_b = rng.integers(unit // 2, unit * 2, size=(2, 2, 28), dtype=dtype)
+            warmup_b[0, 1, 27] = 0        # keep tick 1 non-overflowing on lane (1, 27)
+            warmup_b[1, 1, 27] = max_val  # slab 1 lane 55 finishes warmup at max_val
+            drive_b = rng.integers(unit // 2, unit * 2, size=(4, 2, 28), dtype=dtype)
+            drive_b[0, 1, 27] = max_val   # overflows on t=0!
+            follow_b = np.zeros((12, 2, 28), dtype=dtype)
+            follow_b[3:] = rng.integers(-unit, unit * 2, size=(9, 2, 28), dtype=dtype)
+
+            with Engine(graph, profile, patients=2, channels=28, backend="cpu") as cpu, \
+                 Engine(graph, profile, patients=2, channels=28, backend="cuda") as gpu:
+                cpu.run(warmup_b)
+                gpu.run(warmup_b)
+                with self.assertRaises(NativeError) as c_err:
+                    cpu.run(drive_b)
+                with self.assertRaises(NativeError) as g_err:
+                    gpu.run(drive_b)
+                self.assertEqual(g_err.exception.status, 3)
+                self.assertEqual(c_err.exception.status, 3)
+                self.assertEqual(g_err.exception.completed_steps, 0)
+                self.assertEqual(c_err.exception.completed_steps, 0)
+                assert_cpu_gpu_equal(cpu, gpu, 2)
+
+                cpu.run(follow_b)
+                gpu.run(follow_b)
+                assert_cpu_gpu_equal(cpu, gpu, 2)
+                for p in range(2):
+                    gt, gf = gpu.export_patient_fields(p)
+                    self.assertTrue(np.all(gt == 14))
+                    self.assertGreater(int(gf["max_amp"][:, 1:].max()), 0,
+                                       f"v{version} downstream nodes must receive propagated activity after t=0 overflow")
+
 
 if __name__ == "__main__":
     unittest.main()

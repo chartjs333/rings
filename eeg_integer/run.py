@@ -208,13 +208,17 @@ def _load_patients(args: argparse.Namespace, manifest: dict, selected: list[dict
         raise
 
 
-def _resolve_chunk_steps(args: argparse.Namespace, batch_len: int) -> int:
+def _resolve_chunk_steps(args: argparse.Namespace, batch_len: int, profile: Profile) -> int:
     if 0 < args.checkpoint_every_sec < 0.5:
         return 1
     if args.chunk_steps > 0:
         return args.chunk_steps
     if args.backend == "cuda":
-        return 64 if batch_len <= 8 else 32
+        # Keep each synchronous GPU burst around ~200-400 ms so the 0.5 s
+        # thermal watchdog reacts promptly and Windows WDDM TDR stays safe.
+        if profile.is_v2:
+            return max(2, min(32, 64 // batch_len))
+        return max(4, min(64, 128 // batch_len))
     return 8
 
 
@@ -225,13 +229,17 @@ def run_batch(args: argparse.Namespace, graph: Graph, profile: Profile,
     ticks = start_ticks.copy()
     totals = np.array([len(p.drive) for p in patients], dtype=np.int64)[:, None]
     launches = 0
+    gpu_calls = 0
+    gpu_call_wall_total = 0.0
+    gpu_call_wall_max = 0.0
     last_progress = started
     exit_code = 0
     was_paused = False
+    forced_in_pause = False
     pause_started = None
     pause_seconds = 0.0
     snapshot_seconds = 0.0
-    chunk_steps = _resolve_chunk_steps(args, len(patients))
+    chunk_steps = _resolve_chunk_steps(args, len(patients), profile)
     drive_dtype = np.int64 if profile.is_v2 else np.int32
     drive_buf = np.zeros((chunk_steps, len(patients), 28), dtype=drive_dtype)
 
@@ -273,28 +281,38 @@ def run_batch(args: argparse.Namespace, graph: Graph, profile: Profile,
                 if not status.get("running", True) and status.get("error"):
                     raise RuntimeError(status["error"])
                 stop = (args.out_dir / ".STOP").exists()
-                paused = watchdog.paused or args.pause_file.exists()
+                manual_pause = args.pause_file.exists()
+                paused = watchdog.paused or manual_pause
                 if stop or paused:
                     if not was_paused:
                         print(f"[integer] paused: {watchdog.reason if watchdog.paused else 'PAUSE file'}", flush=True)
-                        # Always force-checkpoint on exit/stop/manual PAUSE.
-                        # During transient thermal cool-down in --pause-mode wait,
-                        # state stays live in memory; only capture if a periodic
-                        # checkpoint is already due so brief hysteresis cycles do
-                        # not thrash the disk.
-                        need_force = stop or args.pause_mode == "exit" or args.pause_file.exists()
-                        now_p = time.perf_counter()
-                        t0 = now_p
-                        for i, p in enumerate(patients):
-                            if p.done:
-                                continue
-                            if need_force:
-                                _capture(engine, i, patients, force=True)
-                            elif args.checkpoint_every_sec > 0 and now_p - p.last_capture >= args.checkpoint_every_sec:
-                                _capture(engine, i, patients, force=False)
-                        snapshot_seconds += time.perf_counter() - t0
                         pause_started = time.perf_counter()
                         was_paused = True
+                        forced_in_pause = False
+                    # Always service checkpoints while paused:
+                    # - Force-checkpoint immediately on exit/.STOP/manual PAUSE
+                    #   (even if PAUSE appears mid-thermal-cooldown).
+                    # - Continue honoring the periodic checkpoint timer during a
+                    #   prolonged thermal wait so progress is not left unsaved.
+                    _check_writers(patients)
+                    need_force = (stop or args.pause_mode == "exit" or manual_pause) and not forced_in_pause
+                    now_p = time.perf_counter()
+                    if need_force:
+                        for i, p in enumerate(patients):
+                            if not p.done:
+                                t0 = time.perf_counter()
+                                _capture(engine, i, patients, force=True)
+                                snapshot_seconds += time.perf_counter() - t0
+                        forced_in_pause = True
+                    elif args.checkpoint_every_sec > 0:
+                        for i, p in enumerate(patients):
+                            if not p.done and now_p - p.last_capture >= args.checkpoint_every_sec:
+                                if p.writer.last_ticks is not None and np.array_equal(ticks[i], p.writer.last_ticks):
+                                    p.last_capture = now_p
+                                else:
+                                    t0 = time.perf_counter()
+                                    _capture(engine, i, patients, force=False)
+                                    snapshot_seconds += time.perf_counter() - t0
                     if stop or args.pause_mode == "exit":
                         exit_code = EXIT_PAUSED
                         break
@@ -303,6 +321,7 @@ def run_batch(args: argparse.Namespace, graph: Graph, profile: Profile,
                 if was_paused:
                     pause_seconds += time.perf_counter() - pause_started
                     was_paused = False
+                    forced_in_pause = False
                     print("[integer] resumed", flush=True)
                 if args.stop_after_steps and launches >= args.stop_after_steps:
                     exit_code = EXIT_PAUSED
@@ -335,7 +354,13 @@ def run_batch(args: argparse.Namespace, graph: Graph, profile: Profile,
                         for c in np.flatnonzero(act_i):
                             t0_idx = int(t_row[c])
                             drive[:, i, c] = patient.drive[t0_idx:t0_idx + steps_to_run, c]
+                t_call = time.perf_counter()
                 done_steps = engine.run(drive, active)
+                call_dt = time.perf_counter() - t_call
+                gpu_calls += 1
+                gpu_call_wall_total += call_dt
+                if call_dt > gpu_call_wall_max:
+                    gpu_call_wall_max = call_dt
                 ticks += active * done_steps
                 launches += done_steps
                 now = time.perf_counter()
@@ -383,6 +408,10 @@ def run_batch(args: argparse.Namespace, graph: Graph, profile: Profile,
                        "checkpoint_count": sum(p.checkpoint_count for p in patients),
                        "periodic_checkpoint_count": sum(p.periodic_checkpoint_count for p in patients),
                        "pause_seconds": pause_seconds, "launches": launches,
+                       "chunk_steps": chunk_steps,
+                       "engine_calls": gpu_calls,
+                       "avg_engine_call_seconds": gpu_call_wall_total / max(gpu_calls, 1),
+                       "max_engine_call_seconds": gpu_call_wall_max,
                        "completed": sum(p.done for p in patients), "thermal": watchdog.status}
 
 
@@ -398,7 +427,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--chunk-steps", type=int, default=0,
-                   help="ticks per native call; 0=auto (64/32 CUDA, 8 CPU)")
+                   help="ticks per native call; 0=auto (targets ~200-400 ms per CUDA call; 8 CPU)")
     p.add_argument("--limit", type=int, default=1, help="0=all selected patients; default 1 for validation")
     p.add_argument("--window-ms", type=int, default=0)
     p.add_argument("--amp-frac-bits", type=int, default=None)

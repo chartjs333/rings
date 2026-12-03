@@ -481,8 +481,14 @@ __global__ void commit_tick_v2(
 }
 
 /* =========================================================================
- * Shared Utility Kernels: finish_tick, rebuild_activity, pack/unpack
+ * Shared Utility Kernels: prepare_tick, finish_tick, rebuild_activity, pack/unpack
  * ========================================================================= */
+
+__global__ void prepare_tick(int32_t num_slabs, uint32_t* nxt_slab_active, const int32_t* error) {
+    if (*error != RI_OK) return;
+    int32_t s = int32_t(blockIdx.x * blockDim.x + threadIdx.x);
+    if (s < num_slabs) nxt_slab_active[s] = 0u;
+}
 
 __global__ void finish_tick(int32_t lanes, int64_t* ticks, const uint8_t* enabled,
                             const int32_t* error, int32_t* completed) {
@@ -846,8 +852,9 @@ RI_API int32_t ri_run(void* handle, int32_t steps, const int32_t* drive,
             for (int32_t t = 0; t < steps; ++t) {
                 int32_t cur = base_p ^ (t & 1);
                 int32_t nxt = cur ^ 1;
-                ri::cuda_check(cudaMemsetAsync(h.slab_active[nxt].data, 0,
-                                               size_t(h.num_slabs) * sizeof(uint32_t), h.compute.value));
+                ri::prepare_tick<<<(h.num_slabs + 31) / 32, 32, 0, h.compute.value>>>(
+                    h.num_slabs, h.slab_active[nxt].data, h.error.data);
+                ri::cuda_check(cudaGetLastError());
                 ri::compute_tick_v1<<<compute_grid, 256, 0, h.compute.value>>>(
                     h.nodes, h.lanes, h.num_slabs, h.nwords, h.stimulus,
                     h.d_row.data, h.d_pre.data, h.d_weights.data,
@@ -979,8 +986,9 @@ RI_API int32_t ri_run_v2(void* handle, int32_t steps, const int64_t* drive,
             for (int32_t t = 0; t < steps; ++t) {
                 int32_t cur = base_p ^ (t & 1);
                 int32_t nxt = cur ^ 1;
-                ri::cuda_check(cudaMemsetAsync(h.slab_active[nxt].data, 0,
-                                               size_t(h.num_slabs) * sizeof(uint32_t), h.compute.value));
+                ri::prepare_tick<<<(h.num_slabs + 31) / 32, 32, 0, h.compute.value>>>(
+                    h.num_slabs, h.slab_active[nxt].data, h.error.data);
+                ri::cuda_check(cudaGetLastError());
                 ri::compute_tick_v2<<<compute_grid, 256, 0, h.compute.value>>>(
                     h.nodes, h.lanes, h.num_slabs, h.nwords, h.stimulus,
                     h.d_row.data, h.d_pre.data, h.d_weights64.data,

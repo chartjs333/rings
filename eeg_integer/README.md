@@ -5,12 +5,14 @@ Separate implementation based on `eeg-multi-gpu-opt@d133790`, in branch
 `eeg_gpu_multi/` are unchanged.
 
 **Status:** native CPU and CUDA (`sm_86`) backends are compiled and verified on
-Windows (MSVC 2019 / CUDA 12.8 / RTX 3070 Laptop GPU 8 GiB). All **90/90**
+Windows (MSVC 2019 / CUDA 12.8 / RTX 3070 Laptop GPU 8 GiB). All **92/92**
 unit and integration tests pass (including `NativeCudaTests` for both profiles
-`rings-int32-phase-v1` and `rings-int64-phase-v2`), together with real FlyWire
-v783 `CPU == CUDA`, `CPU ↔ GPU` cross-backend resume, 4×1000 ms and full 60 s
-(60,000 ms) comparisons against FP64, batch scaling, and alternating checkpoint
-ON/OFF overhead measurements.
+`rings-int32-phase-v1` and `rings-int64-phase-v2`, multi-step post-overflow
+continuation on the same GPU handle, and ongoing-pause checkpoint servicing),
+together with real FlyWire v783 `CPU == CUDA`, `CPU ↔ GPU` cross-backend
+resume, 4×1000 ms and full 60 s (60,000 ms) comparisons against FP64, bounded
+GPU burst latency (`--chunk-steps` auto ≈ 0.16–0.33 s/call at `B=8`), batch
+scaling, and alternating checkpoint ON/OFF overhead measurements.
 
 ## Two profiles: `int64` (default `v2`) and `int32` (`v1`)
 
@@ -117,13 +119,17 @@ Do not expect the old float64 phase hashes, response maps or maximum amplitudes
 to remain identical. Quantization and phase rounding can change gate decisions.
 Existing `RINGSCHK` v2 double checkpoints are deliberately not imported.
 
-Defaults are `--amp-frac-bits 24 --weight-frac-bits 24`. A real value is encoded
-as `RNE(value * 2^bits)`, where RNE means nearest, ties to even. Amplitudes and
-weights use the symmetric signed int32 range `[-2147483647,2147483647]`.
-At 24 amplitude bits, one unit is `2^-24`, approximately `5.96e-8`, and the
-largest positive value is just below 128. Out-of-range and nonfinite inputs
-are rejected, never wrapped, clipped, or silently rescaled. A different scale
-is a different profile and requires a different output directory.
+For `--profile int32` (`rings-int32-phase-v1`), defaults are
+`--amp-frac-bits 24 --weight-frac-bits 24` (symmetric signed int32 range
+`[-2147483647,2147483647]`, `1 ULP ≈ 5.96e-8`, max amplitude `< 128`). For the
+default `--profile int64` (`rings-int64-phase-v2`), defaults are
+`--amp-frac-bits 48 --weight-frac-bits 54` (symmetric signed int64 range,
+`1 ULP ≈ 3.55e-15`, max amplitude `< 32,768`, 128-bit signed dot-product
+accumulator, 64-bit phase `100 * 2^52`). In both profiles, a real value is
+encoded as `RNE(value * 2^bits)`, where RNE means nearest, ties to even.
+Out-of-range and nonfinite inputs are rejected, never wrapped, clipped, or
+silently rescaled. A different scale or profile requires a different output
+directory.
 
 For each neuron/channel and each 1 ms tick:
 
