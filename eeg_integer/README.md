@@ -4,12 +4,45 @@ Separate implementation based on `eeg-multi-gpu-opt@d133790`, in branch
 `eeg-multi-int-delta`. Existing `eeg_multi/`, `eeg2_java/`, `midi2/` and
 `eeg_gpu_multi/` are unchanged.
 
-**Status:** native CPU code is compiled and tested against an independent
-arbitrary-precision Python oracle. The CUDA backend is implemented, but was
-**not compiled or executed in the development environment**: no `nvcc` or GPU
-was available. Windows build scripts likewise need verification on the target
-machine. This branch is ready for that review, not a measured replacement for
-the established FP64 engine.
+**Status:** native CPU and CUDA (`sm_86`) backends are compiled and verified on
+Windows (MSVC 2019 / CUDA 12.8 / RTX 3070 Laptop GPU 8 GiB). All **90/90**
+unit and integration tests pass (including `NativeCudaTests` for both profiles
+`rings-int32-phase-v1` and `rings-int64-phase-v2`), together with real FlyWire
+v783 `CPU == CUDA`, `CPU ↔ GPU` cross-backend resume, 4×1000 ms and full 60 s
+(60,000 ms) comparisons against FP64, batch scaling, and alternating checkpoint
+ON/OFF overhead measurements.
+
+## Two profiles: `int64` (default `v2`) and `int32` (`v1`)
+
+Real FlyWire v783 diagnostics identified two exact root causes of small timing
+and duration discrepancies in `rings-int32-phase-v1` (`Q24` / 32-bit phase):
+
+1. **Amplitude quantization floor:** at `amp_frac_bits=24` (`1 ULP = 5.96e-8`),
+   values in `(0.001, 0.0010000169)` round down below the `0.001` threshold.
+   Because cohort peak `|drive|` reaches `67.70`, `int32` (`max = 128` at Q24)
+   cannot safely raise `amp_frac_bits` above 24 without overflowing.
+2. **Coarse 32-bit phase resolution:** with `PHASE_MODULUS = 100 * 2^24`
+   (`1 quantum = 3.75e-9 rad`), any `|u| < 1.87e-6` rounds phase increments to
+   zero, leaving silent-drift neurons stuck on the exact `+PHASE_QUARTER`
+   boundary where FP64 closes the gate.
+
+`eeg_integer.run` and `eeg_integer.benchmark` therefore default to
+**`--profile int64` (`rings-int64-phase-v2`)**:
+
+- `int64` amplitudes (`--amp-frac-bits 48`, range `±32,768`, `1 ULP = 3.55e-15`),
+- `int64` weights (`--weight-frac-bits 54`, `1 ULP = 5.55e-17`) with exact
+  signed **128-bit** dot-product accumulation and pre-run absolute-weight proof,
+- `int64` phase (`PHASE_MODULUS_64 = 100 * 2^52`, exact 100-tick zero period,
+  `PHASE_GAIN_64 = 4697424805251201962`, shift `amp_frac_bits + 16`,
+  `1 quantum = 1.40e-17 rad`),
+- zero floating-point instructions inside simulation ticks, exact single-RNE
+  coupling, strict rational threshold, and atomic overflow rollback.
+
+`--profile int32` (`rings-int32-phase-v1`, defaults `24/24`) remains fully
+supported and tested. Both profiles share the same slab-major CUDA engine
+(per-slab active-source bitset, 32-edge warp-ballot CSR filter, 2-slab edge
+reuse, single-buffer in-place phase commit, per-slab `streak_bits`, multi-step
+bursts) and non-blocking background DeltaReduce checkpointing.
 
 ## Two execution modes
 

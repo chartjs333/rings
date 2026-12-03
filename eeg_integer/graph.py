@@ -8,7 +8,7 @@ import struct
 
 import numpy as np
 
-from .profile import I32_MAX, I64_MAX, Profile, quantize
+from .profile import I32_MAX, I64_MAX, U64_MAX, Profile, quantize
 
 
 def file_hash(path: Path) -> str:
@@ -37,11 +37,19 @@ class Graph:
     def edges(self) -> int:
         return len(self.pre)
 
+    @property
+    def is_v2(self) -> bool:
+        return self.weights.dtype == np.dtype("<i8")
+
     def validate(self) -> None:
-        for name, dtype in (("row", "<i8"), ("pre", "<i4"), ("weights", "<i4"), ("ids", "<i8")):
+        for name, dtype in (("row", "<i8"), ("pre", "<i4"), ("ids", "<i8")):
             a = getattr(self, name)
             if a.ndim != 1 or a.dtype != np.dtype(dtype) or not a.flags.c_contiguous:
                 raise ValueError(f"graph {name} has invalid dtype/layout")
+        if (self.weights.ndim != 1
+                or self.weights.dtype not in (np.dtype("<i4"), np.dtype("<i8"))
+                or not self.weights.flags.c_contiguous):
+            raise ValueError("graph weights has invalid dtype/layout")
         if not 1 <= self.nodes <= I32_MAX or self.edges > I32_MAX:
             raise ValueError("graph dimensions exceed this backend's supported range")
         if len(self.ids) != self.nodes or len(self.weights) != self.edges:
@@ -54,17 +62,39 @@ class Graph:
             raise ValueError("stimulus absent from graph")
         if np.any(self.pre < 0) or np.any(self.pre >= self.nodes):
             raise ValueError("invalid presynaptic index")
-        if np.any(self.weights == -(1 << 31)):
-            raise ValueError("asymmetric int32 minimum is not in this profile")
-        # E<=INT32_MAX makes the global sum fit int64 too. This proves safety of
-        # EVERY partial dot product even when positive and negative terms cancel.
-        absolute = np.abs(self.weights.astype(np.int64))
-        prefix = np.empty(self.edges + 1, dtype=np.int64)
-        prefix[0] = 0
-        np.cumsum(absolute, out=prefix[1:])
-        row_l1 = prefix[self.row[1:]] - prefix[self.row[:-1]]
-        if np.any(row_l1 > I64_MAX // I32_MAX):
-            raise OverflowError("CSR row cannot guarantee safe int64 accumulation; reduce weight bits")
+        if self.weights.dtype == np.dtype("<i4"):
+            if np.any(self.weights == -(1 << 31)):
+                raise ValueError("asymmetric int32 minimum is not in this profile")
+            # E<=INT32_MAX makes the global sum fit int64 too. This proves safety of
+            # EVERY partial dot product even when positive and negative terms cancel.
+            absolute = np.abs(self.weights.astype(np.int64))
+            prefix = np.empty(self.edges + 1, dtype=np.int64)
+            prefix[0] = 0
+            np.cumsum(absolute, out=prefix[1:])
+            row_l1 = prefix[self.row[1:]] - prefix[self.row[:-1]]
+            if np.any(row_l1 > I64_MAX // I32_MAX):
+                raise OverflowError("CSR row cannot guarantee safe int64 accumulation; reduce weight bits")
+        else:
+            if np.any(self.weights == -(1 << 63)):
+                raise ValueError("asymmetric int64 minimum is not in this profile")
+            # Check exact per-row L1 <= UINT64_MAX < INT128_MAX // INT64_MAX without uint64 wrap.
+            # Fast vectorized check via float64 upper bound first, then exact Python int on any near-limit rows.
+            abs_u = np.abs(self.weights).astype(np.uint64)
+            # Check global sum fits uint64 cleanly (for FlyWire, global sum ~1.38e5 * 2^54 ~2.5e21 > 2^64,
+            # so check per-row via reduceat using float64 screening + exact check!).
+            if self.edges > 0:
+                abs_f = abs_u.astype(np.float64)
+                pf = np.empty(self.edges + 1, dtype=np.float64)
+                pf[0] = 0.0
+                np.cumsum(abs_f, out=pf[1:])
+                row_est = pf[self.row[1:]] - pf[self.row[:-1]]
+                # Any row with estimate >= 2^63 (half of UINT64_MAX) gets exact arbitrary-precision check
+                suspect = np.flatnonzero(row_est >= float(1 << 63))
+                for n in suspect:
+                    s, e = int(self.row[n]), int(self.row[n + 1])
+                    exact = sum(abs(int(v)) for v in self.weights[s:e])
+                    if exact > U64_MAX:
+                        raise OverflowError("CSR row cannot guarantee safe int128 accumulation; reduce weight bits")
 
 
 def load_graph(path: Path, stimulus_id: int, profile: Profile, *, keep_float: bool = False) -> Graph:
@@ -85,7 +115,7 @@ def load_graph(path: Path, stimulus_id: int, profile: Profile, *, keep_float: bo
     found = np.flatnonzero(ids == stimulus_id)
     if len(found) != 1:
         raise ValueError("stimulus must occur exactly once in graph")
-    graph = Graph(row, pre, quantize(raw, profile.weight_frac_bits), ids,
+    graph = Graph(row, pre, quantize(raw, profile.weight_frac_bits, width=profile.bit_width), ids,
                   int(found[0]), file_hash(path), raw if keep_float else None)
     graph.validate()
     return graph

@@ -1,4 +1,4 @@
-"""Typed ctypes interface shared by the CPU and CUDA implementations."""
+"""Typed ctypes interface shared by the CPU and CUDA implementations (v1 int32 and v2 int64)."""
 from __future__ import annotations
 
 import ctypes as ct
@@ -9,7 +9,7 @@ import numpy as np
 
 from .build import DEFAULT_BUILD_DIR, build
 from .graph import Graph
-from .profile import Profile
+from .profile import FIELD_NAMES, FIELD32_NAMES_V2, FIELD64_NAMES_V2, Profile
 
 
 class NativeError(RuntimeError):
@@ -45,6 +45,9 @@ class Engine:
         if not 1 <= threads <= 1024:
             raise ValueError("threads must be 1..1024")
         graph.validate()
+        expected_w_dtype = np.dtype("<i8") if profile.is_v2 else np.dtype("<i4")
+        if graph.weights.dtype != expected_w_dtype:
+            raise ValueError(f"graph weight dtype {graph.weights.dtype} disagrees with profile v{profile.version}")
         path = library or build(backend, build_dir)
         self._dll_dir = None
         if os.name == "nt" and backend == "cuda" and os.environ.get("CUDA_PATH"):
@@ -55,11 +58,18 @@ class Engine:
         lib.ri_abi_version.restype = ct.c_int32
         lib.ri_backend.restype = ct.c_char_p
         lib.ri_last_error.restype = ct.c_char_p
+        # v1 signatures
         lib.ri_create.argtypes = [ct.c_int32, ct.c_int64, I64P, I32P, I32P, ct.c_int32,
-                                 ct.c_int32, ct.c_int32, ct.POINTER(CProfile), ct.POINTER(ct.c_void_p)]
+                                  ct.c_int32, ct.c_int32, ct.POINTER(CProfile), ct.POINTER(ct.c_void_p)]
         lib.ri_run.argtypes = [ct.c_void_p, ct.c_int32, I32P, U8P, ct.POINTER(ct.c_int32)]
-        for name in ("ri_export_patient", "ri_import_patient"):
+        for name in ("ri_export_patient", "ri_export_patient_cf", "ri_import_patient"):
             getattr(lib, name).argtypes = [ct.c_void_p, ct.c_int32, I64P, I32P, ct.c_int64]
+        # v2 signatures
+        lib.ri_create_v2.argtypes = [ct.c_int32, ct.c_int64, I64P, I32P, I64P, ct.c_int32,
+                                     ct.c_int32, ct.c_int32, ct.POINTER(CProfile), ct.POINTER(ct.c_void_p)]
+        lib.ri_run_v2.argtypes = [ct.c_void_p, ct.c_int32, I64P, U8P, ct.POINTER(ct.c_int32)]
+        for name in ("ri_export_patient_v2", "ri_export_patient_cf_v2", "ri_import_patient_v2"):
+            getattr(lib, name).argtypes = [ct.c_void_p, ct.c_int32, I64P, I64P, ct.c_int64, I32P, ct.c_int64]
         lib.ri_destroy.argtypes = [ct.c_void_p]
         lib.ri_set_threads.argtypes = [ct.c_void_p, ct.c_int32]
         lib.ri_round_even.argtypes = [ct.c_int64, ct.c_int64, I64P]
@@ -68,12 +78,17 @@ class Engine:
         self.nodes, self.channels, self.patients = graph.nodes, channels, patients
         self.profile, self.backend = profile, backend
         f = profile.threshold_fraction
-        c_profile = CProfile(1, profile.amp_frac_bits, profile.weight_frac_bits,
+        c_profile = CProfile(profile.version, profile.amp_frac_bits, profile.weight_frac_bits,
                              f.numerator, f.denominator, profile.minimum, profile.warmup_ms)
         self.handle = ct.c_void_p()
-        self._check(lib.ri_create(graph.nodes, graph.edges, graph.row.ctypes.data_as(I64P),
-                    graph.pre.ctypes.data_as(I32P), graph.weights.ctypes.data_as(I32P),
-                    graph.stimulus, patients, channels, ct.byref(c_profile), ct.byref(self.handle)))
+        if profile.is_v2:
+            self._check(lib.ri_create_v2(graph.nodes, graph.edges, graph.row.ctypes.data_as(I64P),
+                        graph.pre.ctypes.data_as(I32P), graph.weights.ctypes.data_as(I64P),
+                        graph.stimulus, patients, channels, ct.byref(c_profile), ct.byref(self.handle)))
+        else:
+            self._check(lib.ri_create(graph.nodes, graph.edges, graph.row.ctypes.data_as(I64P),
+                        graph.pre.ctypes.data_as(I32P), graph.weights.ctypes.data_as(I32P),
+                        graph.stimulus, patients, channels, ct.byref(c_profile), ct.byref(self.handle)))
         try:
             self._check(lib.ri_set_threads(self.handle, threads))
         except BaseException:
@@ -88,8 +103,10 @@ class Engine:
     def run(self, drive: np.ndarray, enabled: np.ndarray | None = None) -> int:
         self._open()
         arr = np.asarray(drive)
-        if arr.dtype != np.dtype("<i4") or arr.ndim != 3 or arr.shape[1:] != (self.patients, self.channels):
-            raise ValueError("drive must be int32 [steps,patients,channels]")
+        expected_dtype = np.dtype("<i8") if self.profile.is_v2 else np.dtype("<i4")
+        if arr.dtype != expected_dtype or arr.ndim != 3 or arr.shape[1:] != (self.patients, self.channels):
+            label = "int64" if self.profile.is_v2 else "int32"
+            raise ValueError(f"drive must be {label} [steps,patients,channels]")
         if not 1 <= len(arr) <= (1 << 31) - 1:
             raise ValueError("invalid chunk length")
         arr = np.ascontiguousarray(arr)
@@ -101,31 +118,92 @@ class Engine:
                 raise ValueError("enabled must be a binary [patients,channels] mask")
             mask = np.ascontiguousarray(mask, dtype=np.uint8)
         completed = ct.c_int32()
-        code = self.lib.ri_run(self.handle, len(arr), arr.ctypes.data_as(I32P),
-                               mask.ctypes.data_as(U8P), ct.byref(completed))
+        if self.profile.is_v2:
+            code = self.lib.ri_run_v2(self.handle, len(arr), arr.ctypes.data_as(I64P),
+                                      mask.ctypes.data_as(U8P), ct.byref(completed))
+        else:
+            code = self.lib.ri_run(self.handle, len(arr), arr.ctypes.data_as(I32P),
+                                   mask.ctypes.data_as(U8P), ct.byref(completed))
         self._check(code, completed.value)
         return completed.value
 
-    def export_patient(self, patient: int) -> tuple[np.ndarray, np.ndarray]:
+    def export_patient(self, patient: int):
+        """Export [nodes, channels] native state: (ticks, state) for v1 or (ticks, state64, state32) for v2."""
         self._open()
         self._patient(patient)
         ticks = np.empty(self.channels, dtype="<i8")
+        if self.profile.is_v2:
+            state64 = np.empty((3, self.nodes, self.channels), dtype="<i8")
+            state32 = np.empty((4, self.nodes, self.channels), dtype="<i4")
+            self._check(self.lib.ri_export_patient_v2(
+                self.handle, patient, ticks.ctypes.data_as(I64P),
+                state64.ctypes.data_as(I64P), state64.size,
+                state32.ctypes.data_as(I32P), state32.size))
+            return ticks, state64, state32
         state = np.empty((7, self.nodes, self.channels), dtype="<i4")
         self._check(self.lib.ri_export_patient(self.handle, patient, ticks.ctypes.data_as(I64P),
-                                              state.ctypes.data_as(I32P), state.size))
+                                               state.ctypes.data_as(I32P), state.size))
         return ticks, state
 
-    def import_patient(self, patient: int, ticks: np.ndarray, state: np.ndarray) -> None:
+    def export_patient_fields(self, patient: int) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        """Fast channel-first export directly into owned [channels, nodes] field arrays (zero Python transpose)."""
         self._open()
         self._patient(patient)
-        ticks, state = np.asarray(ticks), np.asarray(state)
+        ticks = np.empty(self.channels, dtype="<i8")
+        if self.profile.is_v2:
+            state64 = np.empty((3, self.channels, self.nodes), dtype="<i8")
+            state32 = np.empty((4, self.channels, self.nodes), dtype="<i4")
+            self._check(self.lib.ri_export_patient_cf_v2(
+                self.handle, patient, ticks.ctypes.data_as(I64P),
+                state64.ctypes.data_as(I64P), state64.size,
+                state32.ctypes.data_as(I32P), state32.size))
+            fields = {name: state64[i] for i, name in enumerate(FIELD64_NAMES_V2)}
+            for i, name in enumerate(FIELD32_NAMES_V2):
+                fields[name] = state32[i]
+            return ticks, fields
+        state = np.empty((7, self.channels, self.nodes), dtype="<i4")
+        self._check(self.lib.ri_export_patient_cf(self.handle, patient, ticks.ctypes.data_as(I64P),
+                                                  state.ctypes.data_as(I32P), state.size))
+        fields = {name: state[i] for i, name in enumerate(FIELD_NAMES)}
+        return ticks, fields
+
+    def import_patient(self, patient: int, ticks: np.ndarray, state: np.ndarray,
+                       state32: np.ndarray | None = None) -> None:
+        self._open()
+        self._patient(patient)
+        ticks = np.asarray(ticks)
         if ticks.dtype != np.dtype("<i8") or ticks.shape != (self.channels,):
             raise ValueError("ticks must be int64[channels]")
+        ticks = np.ascontiguousarray(ticks)
+        if self.profile.is_v2:
+            if state32 is None:
+                raise ValueError("v2 import_patient requires both state64 and state32")
+            s64, s32 = np.asarray(state), np.asarray(state32)
+            if s64.dtype != np.dtype("<i8") or s64.shape != (3, self.nodes, self.channels):
+                raise ValueError("state64 must be int64[3,nodes,channels]")
+            if s32.dtype != np.dtype("<i4") or s32.shape != (4, self.nodes, self.channels):
+                raise ValueError("state32 must be int32[4,nodes,channels]")
+            s64, s32 = np.ascontiguousarray(s64), np.ascontiguousarray(s32)
+            self._check(self.lib.ri_import_patient_v2(
+                self.handle, patient, ticks.ctypes.data_as(I64P),
+                s64.ctypes.data_as(I64P), s64.size,
+                s32.ctypes.data_as(I32P), s32.size))
+            return
+        state = np.asarray(state)
         if state.dtype != np.dtype("<i4") or state.shape != (7, self.nodes, self.channels):
             raise ValueError("state must be int32[7,nodes,channels]")
-        ticks, state = np.ascontiguousarray(ticks), np.ascontiguousarray(state)
+        state = np.ascontiguousarray(state)
         self._check(self.lib.ri_import_patient(self.handle, patient, ticks.ctypes.data_as(I64P),
-                                              state.ctypes.data_as(I32P), state.size))
+                                               state.ctypes.data_as(I32P), state.size))
+
+    def import_patient_fields(self, patient: int, ticks: np.ndarray, fields: dict[str, np.ndarray]) -> None:
+        if self.profile.is_v2:
+            s64 = np.ascontiguousarray(np.stack([fields[n].T for n in FIELD64_NAMES_V2]), dtype="<i8")
+            s32 = np.ascontiguousarray(np.stack([fields[n].T for n in FIELD32_NAMES_V2]), dtype="<i4")
+            self.import_patient(patient, ticks, s64, s32)
+        else:
+            state = np.ascontiguousarray(np.stack([fields[n].T for n in FIELD_NAMES]), dtype="<i4")
+            self.import_patient(patient, ticks, state)
 
     def _open(self) -> None:
         if not self.handle.value:

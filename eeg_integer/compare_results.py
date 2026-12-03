@@ -1,4 +1,4 @@
-"""Compare integer results with the existing CPU/GPU FP64 summary and map.
+"""Compare integer results (v1 int32 or v2 int64) with the existing CPU/GPU FP64 summary and map.
 
 This compares published response maps and responder metrics, not trajectories or
 FP64 bit patterns. Legacy max_amp values have only ten significant decimal digits;
@@ -28,6 +28,10 @@ from .results import atomic_write, completed, patient_key
 _HEADER = struct.Struct("<8sIIIId")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _METRICS = ("first_ms", "episodes", "duration_ms", "max_amp")
+_SUPPORTED_PROFILES = {
+    "rings-int32-phase-v1": (30, 4),
+    "rings-int64-phase-v2": (56, 8),
+}
 
 
 def _object(pairs):
@@ -86,7 +90,6 @@ def _sha(value, label: str) -> str:
 def _map(path: Path, label: str, *, nodes: int, channels: int,
          scored_steps: int, minimum: int, threshold: Fraction) -> np.ndarray:
     try:
-        # Check length before allocating based on an untrusted header.
         if path.stat().st_size != _HEADER.size + nodes * channels:
             raise ValueError(f"{label} size does not match expected shape")
         raw = path.read_bytes()
@@ -114,7 +117,7 @@ def _node_identity(ids: dict[int, int], node: int, value) -> int:
 
 
 def _integer_metrics(path: Path, flags: np.ndarray, node_ids: dict[int, int],
-                     scored_steps: int) -> dict:
+                     scored_steps: int, *, max_amp_width: int = 4) -> dict:
     names = ("channel", "node", "flywire_id") + _METRICS
     count = int(flags.sum())
     try:
@@ -123,7 +126,12 @@ def _integer_metrics(path: Path, flags: np.ndarray, node_ids: dict[int, int],
     except (OSError, ValueError, KeyError, EOFError, zipfile.BadZipFile) as exc:
         raise ValueError("cannot read integer responder metrics") from exc
     for name, array in arrays.items():
-        width = 8 if name == "flywire_id" else 4
+        if name == "flywire_id":
+            width = 8
+        elif name == "max_amp":
+            width = max_amp_width
+        else:
+            width = 4
         if array.shape != (count,) or array.dtype.kind != "i" or array.dtype.itemsize != width:
             raise ValueError("integer metrics shape or dtype mismatch")
     records = {}
@@ -249,8 +257,10 @@ def compare_results(integer_patient: Path | str, reference_summary: Path | str,
     if not completed(directory, identity):
         raise ValueError("integer result is incomplete or fails file integrity checks")
     profile = summary.get("numeric_profile")
-    if not isinstance(profile, dict) or profile.get("id") != "rings-int32-phase-v1":
+    profile_id = profile.get("id") if isinstance(profile, dict) else None
+    if profile_id not in _SUPPORTED_PROFILES:
         raise ValueError("unsupported integer numeric profile")
+    max_bits, max_amp_width = _SUPPORTED_PROFILES[profile_id]
     nodes = _integer(summary.get("nodes"), "integer node count", 1)
     channels = _integer(summary.get("channels"), "integer channel count", 1)
     steps = _integer(summary.get("total_steps"), "integer total steps")
@@ -260,7 +270,7 @@ def compare_results(integer_patient: Path | str, reference_summary: Path | str,
     denominator = _integer(profile.get("threshold_denominator"), "integer threshold denominator", 1)
     threshold = Fraction(numerator, denominator)
     bits = _integer(profile.get("amplitude_fraction_bits"), "integer amplitude fractional bits")
-    if bits > 30 or profile.get("tick_ms") != 1:
+    if bits > max_bits or profile.get("tick_ms") != 1:
         raise ValueError("unsupported integer amplitude scale or tick duration")
     scale = 1 << bits
     if summary.get("amplitude_unit") != {"numerator": 1, "denominator": scale}:
@@ -279,7 +289,8 @@ def compare_results(integer_patient: Path | str, reference_summary: Path | str,
             or summary.get("qualified_by_channel") != integer_flags.sum(axis=1).tolist()):
         raise ValueError("integer summary counts disagree with response map")
     node_ids: dict[int, int] = {}
-    integer_records = _integer_metrics(directory / "metrics.npz", integer_flags, node_ids, scored)
+    integer_records = _integer_metrics(directory / "metrics.npz", integer_flags, node_ids, scored,
+                                       max_amp_width=max_amp_width)
     reference_records, collected = _reference_metrics(reference, reference_flags, node_ids, scored)
     common = sorted(integer_records.keys() & reference_records.keys())
     false_positive = integer_flags & ~reference_flags
@@ -309,7 +320,7 @@ def compare_results(integer_patient: Path | str, reference_summary: Path | str,
         "settings": {"nodes": nodes, "channels": channels, "total_steps": steps,
                      "warmup_ms": warmup, "scored_steps": scored, "minimum_duration_ms": minimum,
                      "threshold": {"numerator": numerator, "denominator": denominator},
-                     "amplitude_scale": scale},
+                     "amplitude_scale": scale, "numeric_profile_id": profile_id},
         "response_map": {"exact_match": bool(np.array_equal(integer_flags, reference_flags)),
                          "integer_qualified_pairs": len(integer_records),
                          "reference_qualified_pairs": len(reference_records),
@@ -345,7 +356,6 @@ def main(argv: list[str] | None = None) -> int:
         report = compare_results(args.integer_patient, args.reference_summary, reference_map)
         data = (json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
     except (ValueError, KeyError, TypeError, OSError) as exc:
-        # No raw patient identifiers or paths are copied into reports/log messages.
         print("Comparison rejected: " + (str(exc) if isinstance(exc, ValueError)
                                            else "invalid or unreadable result metadata"), file=sys.stderr)
         return 2

@@ -52,6 +52,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--graph", type=Path, required=True)
     result.add_argument("--out-dir", type=Path, required=True)
     result.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
+    result.add_argument("--profile", choices=("int64", "int32"), default="int64")
     result.add_argument("--build-dir", type=Path, default=DEFAULT_BUILD_DIR)
     result.add_argument("--threads", type=int, default=4)
     result.add_argument("--batches", type=parse_batches, default="1,2,4,8,16,32")
@@ -71,8 +72,8 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--cpu-pause-temp", type=float, default=88.0)
     result.add_argument("--cpu-resume-temp", type=float, default=76.0)
     result.add_argument("--gpu-power-limit-w", type=float)
-    result.add_argument("--amp-frac-bits", type=int, default=24)
-    result.add_argument("--weight-frac-bits", type=int, default=24)
+    result.add_argument("--amp-frac-bits", type=int, default=None)
+    result.add_argument("--weight-frac-bits", type=int, default=None)
     result.add_argument("--threshold")
     result.add_argument("--min-duration-ms", type=int)
     result.add_argument("--warmup-ms", type=int)
@@ -166,8 +167,6 @@ def aggregate_report(report: dict, *, expected_count: int, window_ms: int,
         periodic.append(_count(batch.get("periodic_checkpoint_count"), "periodic_checkpoint_count"))
         if periodic[-1] > checkpoints[-1]:
             raise BenchmarkError("periodic checkpoint count exceeds total checkpoint count")
-        # The runner exposes an end sample only. Do not label it an average,
-        # maximum, plateau, or proof of a matched thermal regime.
         thermals.append({"batch_index": index, "sample": batch.get("thermal")})
     expected_sizes = [min(batch_size, expected_count - start)
                       for start in range(0, expected_count, batch_size)]
@@ -216,18 +215,18 @@ def compare_checkpoint_runs(off: dict, on: dict) -> dict:
 def _command(args: argparse.Namespace, output: Path, batch_size: int, interval: float) -> list[str]:
     command = [sys.executable, "-m", "eeg_integer.run", "--manifest", str(args.manifest),
                "--graph", str(args.graph), "--out-dir", str(output), "--backend", args.backend,
-               "--build-dir", str(args.build_dir), "--threads", str(args.threads),
-               "--batch-size", str(batch_size), "--limit", str(args.limit),
-               "--window-ms", str(args.window_ms), "--checkpoint-every-sec", str(interval),
-               "--fresh", "--pause-mode", "exit", "--amp-frac-bits", str(args.amp_frac_bits),
-               "--weight-frac-bits", str(args.weight_frac_bits),
+               "--profile", args.profile, "--build-dir", str(args.build_dir),
+               "--threads", str(args.threads), "--batch-size", str(batch_size),
+               "--limit", str(args.limit), "--window-ms", str(args.window_ms),
+               "--checkpoint-every-sec", str(interval), "--fresh", "--pause-mode", "exit",
                "--gpu-pause-temp", str(args.gpu_pause_temp), "--gpu-resume-temp", str(args.gpu_resume_temp),
                "--cpu-pause-temp", str(args.cpu_pause_temp), "--cpu-resume-temp", str(args.cpu_resume_temp)]
     if args.cpu_temp_file is not None:
         command.extend(("--cpu-temp-file", str(args.cpu_temp_file)))
     if args.allow_missing_cpu_sensor:
         command.append("--allow-missing-cpu-sensor")
-    for flag, value in (("--threshold", args.threshold), ("--min-duration-ms", args.min_duration_ms),
+    for flag, value in (("--amp-frac-bits", args.amp_frac_bits), ("--weight-frac-bits", args.weight_frac_bits),
+                        ("--threshold", args.threshold), ("--min-duration-ms", args.min_duration_ms),
                         ("--warmup-ms", args.warmup_ms), ("--gpu-power-limit-w", args.gpu_power_limit_w)):
         if value is not None:
             command.extend((flag, str(value)))
@@ -273,9 +272,9 @@ def _run_one(args: argparse.Namespace, selected: list[dict], session: Path,
     command = _command(args, output, batch_size, interval)
     print(f"[integer-benchmark] {run_id}: {args.limit} distinct patients × {args.window_ms} ms; "
           f"checkpoint interval={interval:g} wall seconds", flush=True)
-    started = time.monotonic()
+    started = time.perf_counter()
     process = subprocess.run(command, cwd=REPO, check=False)
-    process_wall = time.monotonic() - started
+    process_wall = time.perf_counter() - started
     if process.returncode != 0:
         suffix = " (paused/partial; not benchmark data)" if process.returncode == run_exit_paused() else ""
         raise BenchmarkError(f"{run_id} exited with status {process.returncode}{suffix}; no ratio will use this run")
@@ -287,17 +286,15 @@ def _run_one(args: argparse.Namespace, selected: list[dict], session: Path,
         raise BenchmarkError(f"{run_id} did not produce a valid complete runner report") from exc
     workload = _result_workload(output, selected, args, manifest_hash, graph_hash, aggregate["numeric_profile"])
     return {"run_id": run_id, "repeat": repeat, "mode": mode, "backend": args.backend,
-            "threads": args.threads, "batch_size": batch_size, "window_ms": args.window_ms,
-            "checkpoint_interval_seconds": interval, "output_dir": str(output),
-            "workload_sha256": workload, "manifest_sha256": manifest_hash,
-            "process_wall_seconds": process_wall,
+            "profile": args.profile, "threads": args.threads, "batch_size": batch_size,
+            "window_ms": args.window_ms, "checkpoint_interval_seconds": interval,
+            "output_dir": str(output), "workload_sha256": workload,
+            "manifest_sha256": manifest_hash, "process_wall_seconds": process_wall,
             "process_throughput_patient_seconds_per_second": aggregate["patient_seconds"] / process_wall,
             **aggregate}
 
 
 def run_exit_paused() -> int:
-    # Keep the subprocess status tied to the runner without importing it during
-    # parser-only use or depending on a magic number in the comparison logic.
     from .run import EXIT_PAUSED
     return EXIT_PAUSED
 
@@ -314,7 +311,8 @@ def main(argv: list[str] | None = None) -> int:
         "format": "RINGS-INTEGER-BENCHMARK", "version": 1, "status": "running",
         "session_id": session_id, "manifest_sha256": manifest_hash, "graph_sha256": graph_hash,
         "selected_patient_count": args.limit, "window_ms": args.window_ms,
-        "batch_sizes": list(args.batches), "repeats": args.repeats, "backend": args.backend,
+        "batch_sizes": list(args.batches), "repeats": args.repeats,
+        "backend": args.backend, "profile": args.profile,
         "checkpoint_interval_seconds": args.checkpoint_interval,
         "compare_checkpoint_overhead": args.compare_checkpoint_overhead,
         "wall_seconds_definition": "sum of runner run_batch wall times, including state/results I/O; "
@@ -330,8 +328,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         print(f"[integer-benchmark] fixed cohort: first {args.limit} distinct manifest patients, "
               f"{args.window_ms} ms each, batch sizes {','.join(map(str, args.batches))}", flush=True)
-        # Compile once outside all timed runs; every subprocess reuses the
-        # source-signature-checked library instead of charging first-run compile.
         build(args.backend, args.build_dir)
         expected_workload = None
         pair_index = 0

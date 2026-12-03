@@ -43,20 +43,41 @@ class Patient:
     periodic_checkpoint_count: int = 0
 
 
-def snapshot_from_engine(engine: Engine, index: int, patient: Patient,
-                         exported: tuple[np.ndarray, np.ndarray] | None = None) -> PatientSnapshot:
-    ticks, state = exported if exported is not None else engine.export_patient(index)
+def _fields_from_export(engine: Engine, exported) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+    if engine.profile.is_v2:
+        ticks, state64, state32 = exported
+        fields = {
+            "phase": np.ascontiguousarray(state64[0].T),
+            "output": np.ascontiguousarray(state64[1].T),
+            "max_amp": np.ascontiguousarray(state64[2].T),
+            "streak": np.ascontiguousarray(state32[0].T),
+            "first_ms": np.ascontiguousarray(state32[1].T),
+            "episodes": np.ascontiguousarray(state32[2].T),
+            "duration_ms": np.ascontiguousarray(state32[3].T),
+        }
+        return ticks, fields
+    ticks, state = exported
     fields = {name: np.ascontiguousarray(state[i].T) for i, name in enumerate(FIELD_NAMES)}
-    base = patient.base
+    return ticks, fields
+
+
+def snapshot_from_engine(engine: Engine, index: int, patient: Patient,
+                         exported=None) -> PatientSnapshot:
+    if exported is None:
+        ticks, fields = engine.export_patient_fields(index)
+    else:
+        ticks, fields = _fields_from_export(engine, exported)
+    schema = engine.profile.version
+    base = patient.writer.last_snapshot if patient.writer.last_snapshot is not None else patient.base
+    base_digest = None if base is None else snapshot_hash(base)
     target = PatientSnapshot(patient.identity, 0 if base is None else base.revision + 1,
-                             ticks, fields, None if base is None else snapshot_hash(base))
+                             ticks, fields, base_digest, state_schema=schema)
     if base is None:
         return target
-    # Actual reduce->apply path. Each independent channel shard owns all neural
-    # and scoring state for its channels; all patches bind the same checkpoint.
     patches = [make_delta(base, target, channels=range(c, min(c + 7, engine.channels)),
-                          worker_id=f"channels-{c}") for c in range(0, engine.channels, 7)]
-    reduced = reduce_deltas(base, patches)
+                          worker_id=f"channels-{c}", base_digest=base_digest)
+               for c in range(0, engine.channels, 7)]
+    reduced = reduce_deltas(base, patches, base_digest=base_digest)
     if snapshot_hash(reduced) != snapshot_hash(target):
         raise RuntimeError("reduced patient state does not match the captured state")
     return reduced
@@ -97,24 +118,43 @@ def _capture(engine: Engine, index: int, patients: list[Patient], *, force: bool
                 p.writer.flush()
     elif _check_writers(patients):
         return
-    ticks, state = engine.export_patient(index)
-    if patient.base is not None and np.array_equal(ticks, patient.base.channel_tick):
-        patient.last_capture = time.monotonic()
+    ticks, fields = engine.export_patient_fields(index)
+    last_ticks = patient.writer.last_ticks
+    if last_ticks is not None and np.array_equal(ticks, last_ticks):
+        patient.last_capture = time.perf_counter()
         return
-    needed = 7 * engine.nodes * engine.channels * 4 + 16 * 1024 * 1024
+    bytes_per_cell = 40 if engine.profile.is_v2 else 28
+    needed = bytes_per_cell * engine.nodes * engine.channels + 16 * 1024 * 1024
     patient.store.root.mkdir(parents=True, exist_ok=True)
     if shutil.disk_usage(patient.store.root).free < needed:
         raise OSError("insufficient disk space for a complete checkpoint generation")
-    target = snapshot_from_engine(engine, index, patient, (ticks, state))
-    if not patient.writer.submit(target):
+    if not patient.writer.submit_delta_capture(
+        patient.identity, ticks, fields, state_schema=engine.profile.version
+    ):
         raise RuntimeError("checkpoint queue unexpectedly full")
-    patient.base = target
     patient.checkpoint_count += 1
     if not force:
         patient.periodic_checkpoint_count += 1
-    patient.last_capture = time.monotonic()
+    patient.last_capture = time.perf_counter()
     if force:
         patient.writer.flush()
+        patient.base = patient.writer.last_snapshot
+
+
+def _format_thermal(status: dict) -> str:
+    gpu = status.get("gpu")
+    cpu = status.get("cpu")
+    if isinstance(gpu, dict) and gpu.get("temperature_c") is not None:
+        g = f"{gpu['temperature_c']:.0f}C"
+        if gpu.get("power_w") is not None:
+            g += f"/{gpu['power_w']:.1f}W"
+    else:
+        g = "n/a"
+    if isinstance(cpu, dict) and cpu.get("temperature_c") is not None:
+        c = f"{cpu['temperature_c']:.0f}C"
+    else:
+        c = "n/a"
+    return f"GPU={g} CPU={c}"
 
 
 def _load_patients(args: argparse.Namespace, manifest: dict, selected: list[dict],
@@ -152,21 +192,35 @@ def _load_patients(args: argparse.Namespace, manifest: dict, selected: list[dict
                 raise ValueError("--fresh requires an unused output/checkpoint directory")
             bind_identity(result_dir, identity)
             if base is not None:
-                if set(base.fields) != set(FIELD_NAMES) or any(v.shape != (28, graph.nodes) for v in base.fields.values()):
+                if (set(base.fields) != set(FIELD_NAMES)
+                        or base.state_schema != profile.version
+                        or any(v.shape != (28, graph.nodes) for v in base.fields.values())):
                     raise ValueError("checkpoint field schema does not match this engine")
                 if np.any(base.channel_tick > length):
                     raise ValueError("checkpoint lies beyond the input recording")
-            patients.append(Patient(identity, quantize(drive, profile.amp_frac_bits), result_dir,
-                                    store, AsyncCheckpointWriter(store), base, time.monotonic()))
+            q_drive = quantize(drive, profile.amp_frac_bits, width=profile.bit_width)
+            patients.append(Patient(identity, q_drive, result_dir,
+                                    store, AsyncCheckpointWriter(store, initial_base=base),
+                                    base, time.perf_counter()))
         return patients, skipped
     except BaseException:
         _close_writers(patients)
         raise
 
 
+def _resolve_chunk_steps(args: argparse.Namespace, batch_len: int) -> int:
+    if 0 < args.checkpoint_every_sec < 0.5:
+        return 1
+    if args.chunk_steps > 0:
+        return args.chunk_steps
+    if args.backend == "cuda":
+        return 64 if batch_len <= 8 else 32
+    return 8
+
+
 def run_batch(args: argparse.Namespace, graph: Graph, profile: Profile,
               patients: list[Patient], watchdog: ThermalWatchdog) -> tuple[int, dict]:
-    started = time.monotonic()
+    started = time.perf_counter()
     start_ticks = np.zeros((len(patients), 28), dtype=np.int64)
     ticks = start_ticks.copy()
     totals = np.array([len(p.drive) for p in patients], dtype=np.int64)[:, None]
@@ -177,30 +231,40 @@ def run_batch(args: argparse.Namespace, graph: Graph, profile: Profile,
     pause_started = None
     pause_seconds = 0.0
     snapshot_seconds = 0.0
+    chunk_steps = _resolve_chunk_steps(args, len(patients))
+    drive_dtype = np.int64 if profile.is_v2 else np.int32
+    drive_buf = np.zeros((chunk_steps, len(patients), 28), dtype=drive_dtype)
+
     with Engine(graph, profile, patients=len(patients), backend=args.backend, threads=args.threads,
                 build_dir=args.build_dir) as engine:
         for i, patient in enumerate(patients):
             if patient.base is not None:
-                state = np.stack([patient.base.fields[name].T for name in FIELD_NAMES])
-                engine.import_patient(i, patient.base.channel_tick, np.ascontiguousarray(state))
+                engine.import_patient_fields(i, patient.base.channel_tick, patient.base.fields)
                 ticks[i] = patient.base.channel_tick
         start_ticks[:] = ticks
         try:
             while not all(p.done for p in patients):
                 _check_writers(patients)
                 active = ticks < totals
-                # Completion is durable even if a thermal/manual pause arrived
-                # immediately after the final tick. This launches no computation.
                 for i, patient in enumerate(patients):
                     if not patient.done and not active[i].any():
                         for p in patients:
                             p.writer.flush()
-                        final = snapshot_from_engine(engine, i, patient)
-                        write_result(patient.result_dir, final, graph, profile, len(patient.drive), backend=args.backend)
                         if args.keep_completed_checkpoints:
+                            final = snapshot_from_engine(engine, i, patient)
+                            write_result(patient.result_dir, final, graph, profile, len(patient.drive), backend=args.backend)
                             patient.store.save(final)
-                        elif patient.store.root.exists():
-                            shutil.rmtree(patient.store.root)
+                        else:
+                            f_ticks, f_fields = engine.export_patient_fields(i)
+                            base = patient.writer.last_snapshot
+                            parent_digest = patient.writer._worker_base_digest if base is not None else None
+                            final = PatientSnapshot(patient.identity,
+                                                    0 if base is None else base.revision + 1,
+                                                    f_ticks, f_fields, parent_digest,
+                                                    state_schema=profile.version)
+                            write_result(patient.result_dir, final, graph, profile, len(patient.drive), backend=args.backend)
+                            if patient.store.root.exists():
+                                shutil.rmtree(patient.store.root)
                         patient.done = True
                         print(f"[integer] completed patient {i+1}/{len(patients)}; result committed", flush=True)
                 if all(p.done for p in patients):
@@ -211,16 +275,25 @@ def run_batch(args: argparse.Namespace, graph: Graph, profile: Profile,
                 stop = (args.out_dir / ".STOP").exists()
                 paused = watchdog.paused or args.pause_file.exists()
                 if stop or paused:
-                    # Compute is already stopped BEFORE snapshot capture or disk
-                    # wait. The independent watchdog never holds a writer lock.
                     if not was_paused:
                         print(f"[integer] paused: {watchdog.reason if watchdog.paused else 'PAUSE file'}", flush=True)
-                        t0 = time.monotonic()
+                        # Always force-checkpoint on exit/stop/manual PAUSE.
+                        # During transient thermal cool-down in --pause-mode wait,
+                        # state stays live in memory; only capture if a periodic
+                        # checkpoint is already due so brief hysteresis cycles do
+                        # not thrash the disk.
+                        need_force = stop or args.pause_mode == "exit" or args.pause_file.exists()
+                        now_p = time.perf_counter()
+                        t0 = now_p
                         for i, p in enumerate(patients):
-                            if not p.done:
+                            if p.done:
+                                continue
+                            if need_force:
                                 _capture(engine, i, patients, force=True)
-                        snapshot_seconds += time.monotonic() - t0
-                        pause_started = time.monotonic()
+                            elif args.checkpoint_every_sec > 0 and now_p - p.last_capture >= args.checkpoint_every_sec:
+                                _capture(engine, i, patients, force=False)
+                        snapshot_seconds += time.perf_counter() - t0
+                        pause_started = time.perf_counter()
                         was_paused = True
                     if stop or args.pause_mode == "exit":
                         exit_code = EXIT_PAUSED
@@ -228,53 +301,64 @@ def run_batch(args: argparse.Namespace, graph: Graph, profile: Profile,
                     time.sleep(0.1)
                     continue
                 if was_paused:
-                    pause_seconds += time.monotonic() - pause_started
+                    pause_seconds += time.perf_counter() - pause_started
                     was_paused = False
                     print("[integer] resumed", flush=True)
                 if args.stop_after_steps and launches >= args.stop_after_steps:
                     exit_code = EXIT_PAUSED
                     break
-                now = time.monotonic()
+                now = time.perf_counter()
                 if args.checkpoint_every_sec > 0:
                     for i, patient in enumerate(patients):
                         if not patient.done and now - patient.last_capture >= args.checkpoint_every_sec:
-                            t0 = time.monotonic()
+                            t0 = time.perf_counter()
                             _capture(engine, i, patients, force=False)
-                            snapshot_seconds += time.monotonic() - t0
-                # Recheck the gate after any snapshot/preparation work.
+                            snapshot_seconds += time.perf_counter() - t0
                 if watchdog.paused:
                     continue
-                drive = np.zeros((1, len(patients), 28), dtype=np.int32)
+                remaining = totals - ticks
+                min_rem = int(remaining[active].min())
+                steps_to_run = min(chunk_steps, min_rem)
+                if args.stop_after_steps:
+                    steps_to_run = min(steps_to_run, args.stop_after_steps - launches)
+                drive = drive_buf[:steps_to_run]
+                drive.fill(0)
                 for i, patient in enumerate(patients):
-                    for c in np.flatnonzero(active[i]):
-                        drive[0, i, c] = patient.drive[ticks[i, c], c]
+                    act_i = active[i]
+                    if not act_i.any():
+                        continue
+                    t_row = ticks[i]
+                    if act_i.all() and np.all(t_row == t_row[0]):
+                        t0_idx = int(t_row[0])
+                        drive[:, i, :] = patient.drive[t0_idx:t0_idx + steps_to_run, :]
+                    else:
+                        for c in np.flatnonzero(act_i):
+                            t0_idx = int(t_row[c])
+                            drive[:, i, c] = patient.drive[t0_idx:t0_idx + steps_to_run, c]
                 done_steps = engine.run(drive, active)
                 ticks += active * done_steps
                 launches += done_steps
+                now = time.perf_counter()
                 if now - last_progress >= args.progress_every_sec:
                     progress = int(ticks.sum() - start_ticks.sum()) / 28000.0
-                    print(f"[integer] backend={args.backend} EEG ms={ticks.min()}..{ticks.max()} "
+                    print(f"[integer] backend={args.backend} profile=v{profile.version} EEG ms={ticks.min()}..{ticks.max()} "
                           f"throughput={progress / max(now-started, 1e-9):.4f} pat-s/s "
-                          f"GPU={watchdog.status.get('gpu')} CPU={watchdog.status.get('cpu')}", flush=True)
+                          f"{_format_thermal(watchdog.status)}", flush=True)
                     last_progress = now
         except KeyboardInterrupt:
             exit_code = EXIT_PAUSED
             print("[integer] Ctrl+C: computation stopped; committing patient checkpoints", flush=True)
         finally:
-            # Export actual native clocks: Ctrl+C may arrive just after a ctypes
-            # call committed its tick but before Python updated the counters.
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             original_error = sys.exc_info()[0] is not None
             save_errors = []
             for i, patient in enumerate(patients):
                 if not patient.done:
                     try:
-                        # On an earlier writer failure, its last accepted base may
-                        # be non-durable. Preserve its prior valid generations and
-                        # still allow healthy patients to save their own state.
                         patient.writer.raise_if_failed()
                         _capture(engine, i, patients, force=True, allow_failed_writers=True)
-                        ticks[i] = patient.base.channel_tick
+                        if patient.writer.last_ticks is not None:
+                            ticks[i] = patient.writer.last_ticks
                     except BaseException as exc:
                         save_errors.append(exc)
             for patient in patients:
@@ -282,15 +366,15 @@ def run_batch(args: argparse.Namespace, graph: Graph, profile: Profile,
                     patient.writer.flush()
                 except BaseException as exc:
                     save_errors.append(exc)
-            snapshot_seconds += time.monotonic() - t0
+            snapshot_seconds += time.perf_counter() - t0
             if was_paused and pause_started is not None:
-                pause_seconds += time.monotonic() - pause_started
+                pause_seconds += time.perf_counter() - pause_started
             if save_errors:
                 if original_error:
                     print(f"[integer] checkpoint recovery also failed: {save_errors[0]}", file=sys.stderr, flush=True)
                 else:
                     raise RuntimeError("could not commit all stopped patient checkpoints") from save_errors[0]
-    elapsed = time.monotonic() - started
+    elapsed = time.perf_counter() - started
     progressed = int(ticks.sum() - start_ticks.sum()) / 28000.0
     return exit_code, {"backend": args.backend, "patients": len(patients),
                        "wall_seconds": elapsed, "patient_seconds": progressed,
@@ -308,13 +392,17 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--graph", type=Path, default=REPO / ".runtime/java_graph/graph.bin")
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--backend", choices=("cpu", "cuda", "gpu"), default="cpu")
+    p.add_argument("--profile", choices=("int64", "int32"), default="int64",
+                   help="int64=rings-int64-phase-v2 (default, Q48/Q54, 64-bit phase); int32=rings-int32-phase-v1")
     p.add_argument("--build-dir", type=Path, default=DEFAULT_BUILD_DIR)
     p.add_argument("--threads", type=int, default=4)
     p.add_argument("--batch-size", type=int, default=1)
+    p.add_argument("--chunk-steps", type=int, default=0,
+                   help="ticks per native call; 0=auto (64/32 CUDA, 8 CPU)")
     p.add_argument("--limit", type=int, default=1, help="0=all selected patients; default 1 for validation")
     p.add_argument("--window-ms", type=int, default=0)
-    p.add_argument("--amp-frac-bits", type=int, default=24)
-    p.add_argument("--weight-frac-bits", type=int, default=24)
+    p.add_argument("--amp-frac-bits", type=int, default=None)
+    p.add_argument("--weight-frac-bits", type=int, default=None)
     p.add_argument("--threshold", default=None)
     p.add_argument("--min-duration-ms", type=int, default=None)
     p.add_argument("--warmup-ms", type=int, default=None)
@@ -342,8 +430,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     if args.backend == "gpu":
         args.backend = "cuda"
-    if not 1 <= args.batch_size <= 32 or args.limit < 0 or args.stop_after_steps < 0:
-        raise ValueError("invalid batch, limit, or step count")
+    if not 1 <= args.batch_size <= 32 or args.limit < 0 or args.stop_after_steps < 0 or args.chunk_steps < 0:
+        raise ValueError("invalid batch, limit, chunk_steps, or step count")
     if (not math.isfinite(args.checkpoint_every_sec) or not math.isfinite(args.progress_every_sec)
             or args.checkpoint_every_sec < 0 or args.progress_every_sec <= 0):
         raise ValueError("invalid checkpoint/progress interval")
@@ -361,18 +449,22 @@ def main(argv: list[str] | None = None) -> int:
         selected = selected[:args.limit]
     if not selected or len({str(p["patient_id"]) for p in selected}) != len(selected):
         raise ValueError("selected patients must be nonempty and unique")
-    profile = Profile(args.amp_frac_bits, args.weight_frac_bits,
+    version = 2 if args.profile == "int64" else 1
+    amp_bits = args.amp_frac_bits if args.amp_frac_bits is not None else (48 if version == 2 else 24)
+    weight_bits = args.weight_frac_bits if args.weight_frac_bits is not None else (54 if version == 2 else 24)
+    profile = Profile(amp_bits, weight_bits,
                       str(args.threshold if args.threshold is not None else manifest.get("threshold", "0.001")),
                       args.min_duration_ms if args.min_duration_ms is not None else int(manifest.get("min_duration_ms", 5)),
-                      args.warmup_ms if args.warmup_ms is not None else int(manifest.get("warmup_ms", 0)))
+                      args.warmup_ms if args.warmup_ms is not None else int(manifest.get("warmup_ms", 0)),
+                      version=version)
     graph = load_graph(args.graph, int(manifest.get("stimulus_flywire_id", "720575940624963786")), profile)
     reports = []
     skipped = 0
     watchdog = ThermalWatchdog(gpu_index=0 if args.backend == "cuda" else None,
-                              cpu_temp_file=args.cpu_temp_file, require_cpu=not args.allow_missing_cpu_sensor,
-                              gpu_pause=args.gpu_pause_temp, gpu_resume=args.gpu_resume_temp,
-                              cpu_pause=args.cpu_pause_temp, cpu_resume=args.cpu_resume_temp,
-                              power_limit_w=args.gpu_power_limit_w).start()
+                               cpu_temp_file=args.cpu_temp_file, require_cpu=not args.allow_missing_cpu_sensor,
+                               gpu_pause=args.gpu_pause_temp, gpu_resume=args.gpu_resume_temp,
+                               cpu_pause=args.cpu_pause_temp, cpu_resume=args.cpu_resume_temp,
+                               power_limit_w=args.gpu_power_limit_w).start()
     try:
         watchdog.ready_event.wait(3.0)
         if not watchdog.status.get("running", True) and watchdog.status.get("error"):

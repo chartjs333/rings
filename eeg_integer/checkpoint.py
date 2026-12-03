@@ -1,8 +1,10 @@
 """Exact per-patient integer checkpoints and disjoint-channel delta reduction.
 
+Supports both state_schema=1 (int32 fields) and state_schema=2 (int32/int64 fields).
 This module never averages patients, changes numeric profiles, or parallelizes
 dependent time steps.  A delta is a set of channel-owned int64 additions to an
-int32 base, with checked bounds; dense target replacements are used when smaller.
+integer base, with checked bounds; dense target replacements are used when smaller
+or when an int64 difference would overflow int64.
 
 Each durable generation is independently readable.  Unchanged channel blocks may
 be hardlinked from the preceding generation, while changed blocks are rewritten.
@@ -41,6 +43,8 @@ _I32 = np.dtype("<i4")
 _I64 = np.dtype("<i8")
 _I32_MIN = -(1 << 31)
 _I32_MAX = (1 << 31) - 1
+_I64_MIN = -(1 << 63)
+_I64_MAX = (1 << 63) - 1
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
 _FIELD = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,95}\Z")
 _GEN = re.compile(r"gen-(\d{20})-([0-9a-f]{64})\Z")
@@ -92,8 +96,6 @@ def _identity(value: Identity | Mapping[str, Any]) -> dict[str, Any]:
     if any(not isinstance(key, str) for key in value):
         raise IdentityMismatchError("identity keys must be strings")
     result = json.loads(_json_bytes(dict(value)))
-    # A dict can carry additional profile/source metadata, but these four
-    # identities are mandatory; profile_sha256 must cover preprocessing/scoring.
     for key in ("patient_id", "graph_sha256", "input_sha256", "profile_sha256"):
         if not isinstance(result.get(key), str) or not result[key]:
             raise IdentityMismatchError(f"missing identity field: {key}")
@@ -119,6 +121,17 @@ def _array(value: Any, dtype: np.dtype, label: str) -> np.ndarray:
     return np.ascontiguousarray(array, dtype=dtype)
 
 
+def _field_array(value: Any, label: str, state_schema: int) -> np.ndarray:
+    array = np.asarray(value)
+    if state_schema == 1:
+        return _array(array, _I32, label)
+    if array.dtype.kind == "i" and array.dtype.itemsize == 4:
+        return np.ascontiguousarray(array, dtype=_I32)
+    if array.dtype.kind == "i" and array.dtype.itemsize == 8:
+        return np.ascontiguousarray(array, dtype=_I64)
+    raise CheckpointError(f"{label} must have signed int32 or int64 dtype")
+
+
 @dataclass(frozen=True)
 class PatientSnapshot:
     """A consistent per-patient state; arrays have channel as their first axis.
@@ -133,8 +146,13 @@ class PatientSnapshot:
     channel_tick: np.ndarray
     fields: Mapping[str, np.ndarray]
     parent_hash: str | None = None
+    state_schema: int = 1
 
     def __post_init__(self) -> None:
+        schema = _checked_int(self.state_schema, "state_schema", 1)
+        if schema not in (1, 2):
+            raise CheckpointError("state_schema must be 1 or 2")
+        object.__setattr__(self, "state_schema", schema)
         object.__setattr__(self, "identity", _identity(self.identity))
         object.__setattr__(self, "revision", _checked_int(self.revision, "revision"))
         if self.revision >= 10**20:
@@ -149,7 +167,7 @@ class PatientSnapshot:
         for name, value in sorted(self.fields.items()):
             if not isinstance(name, str) or not _FIELD.fullmatch(name):
                 raise CheckpointError("invalid state field name")
-            array = _array(value, _I32, f"field {name}")
+            array = _field_array(value, f"field {name}", schema)
             if array.ndim < 1 or array.shape[0] != ticks.size:
                 raise CheckpointError(f"field {name} must have channel as its first axis")
             fields[name] = array
@@ -169,17 +187,21 @@ def copy_snapshot(snapshot: PatientSnapshot) -> PatientSnapshot:
     return PatientSnapshot(snapshot.identity, snapshot.revision,
                            snapshot.channel_tick.copy(),
                            {name: value.copy() for name, value in snapshot.fields.items()},
-                           snapshot.parent_hash)
+                           snapshot.parent_hash, snapshot.state_schema)
+
+
+def _dtype_str(dtype: np.dtype) -> str:
+    return "<i8" if dtype.itemsize == 8 else "<i4"
 
 
 def _schema(snapshot: PatientSnapshot) -> list[dict[str, Any]]:
-    return [{"name": name, "dtype": "<i4", "shape": list(value.shape)}
+    return [{"name": name, "dtype": _dtype_str(value.dtype), "shape": list(value.shape)}
             for name, value in sorted(snapshot.fields.items())]
 
 
 def snapshot_hash(snapshot: PatientSnapshot) -> str:
     """Hash identity, revision/parent, schema, ticks and every integer state bit."""
-    header = _json_bytes({"version": 1, "identity": snapshot.identity,
+    header = _json_bytes({"version": snapshot.state_schema, "identity": snapshot.identity,
                           "revision": snapshot.revision,
                           "parent_hash": snapshot.parent_hash,
                           "channels": snapshot.channel_count,
@@ -187,9 +209,12 @@ def snapshot_hash(snapshot: PatientSnapshot) -> str:
     digest = hashlib.sha256(b"RINGS-INTEGER-STATE-1\0")
     digest.update(struct.pack("<Q", len(header)))
     digest.update(header)
-    digest.update(np.ascontiguousarray(snapshot.channel_tick, dtype=_I64).tobytes())
+    ticks = np.ascontiguousarray(snapshot.channel_tick, dtype=_I64)
+    digest.update(memoryview(ticks).cast("B"))
     for _, value in sorted(snapshot.fields.items()):
-        digest.update(np.ascontiguousarray(value, dtype=_I32).tobytes())
+        target_dtype = _I64 if value.dtype.itemsize == 8 else _I32
+        arr = value if (value.dtype == target_dtype and value.flags.c_contiguous) else np.ascontiguousarray(value, dtype=target_dtype)
+        digest.update(memoryview(arr).cast("B"))
     return digest.hexdigest()
 
 
@@ -210,7 +235,7 @@ class DeltaPatch:
     target_revision: int
     channels: tuple[int, ...]
     channel_tick: np.ndarray
-    schema: tuple[tuple[str, tuple[int, ...]], ...]
+    schema: tuple[tuple[str, str, tuple[int, ...]], ...]
     changes: tuple[FieldDelta, ...]
     worker_id: str
     checksum: str
@@ -222,8 +247,9 @@ class DeltaPatch:
             for change in self.changes))
 
 
-def _delta_schema(snapshot: PatientSnapshot) -> tuple[tuple[str, tuple[int, ...]], ...]:
-    return tuple((name, tuple(value.shape)) for name, value in sorted(snapshot.fields.items()))
+def _delta_schema(snapshot: PatientSnapshot) -> tuple[tuple[str, str, tuple[int, ...]], ...]:
+    return tuple((name, _dtype_str(value.dtype), tuple(value.shape))
+                 for name, value in sorted(snapshot.fields.items()))
 
 
 def _patch_hash(patch: DeltaPatch) -> str:
@@ -238,11 +264,11 @@ def _patch_hash(patch: DeltaPatch) -> str:
                            "indices_shape": None if item.indices is None else item.indices.shape}
                           for item in patch.changes]}
     digest = hashlib.sha256(b"RINGS-INTEGER-DELTA-1\0" + _json_bytes(header))
-    digest.update(patch.channel_tick.tobytes())
+    digest.update(memoryview(np.ascontiguousarray(patch.channel_tick)).cast("B"))
     for change in patch.changes:
         if change.indices is not None:
-            digest.update(change.indices.tobytes())
-        digest.update(change.values.tobytes())
+            digest.update(memoryview(np.ascontiguousarray(change.indices)).cast("B"))
+        digest.update(memoryview(np.ascontiguousarray(change.values)).cast("B"))
     return digest.hexdigest()
 
 
@@ -256,16 +282,17 @@ def _channels(channels: Iterable[int] | None, count: int) -> tuple[int, ...]:
 
 def make_delta(base: PatientSnapshot, target: PatientSnapshot,
                channels: Iterable[int] | None = None,
-               worker_id: str | None = None) -> DeltaPatch:
-    """Build an exact shard against one common base; never subtract in int32."""
+               worker_id: str | None = None,
+               *, base_digest: str | None = None) -> DeltaPatch:
+    """Build an exact shard against one common base; never subtract with wrapping overflow."""
     if base.identity != target.identity:
         raise IdentityMismatchError("delta identities differ")
     if _delta_schema(base) != _delta_schema(target):
         raise CheckpointError("delta schemas differ")
-    base_digest = snapshot_hash(base)
+    digest = snapshot_hash(base) if base_digest is None else base_digest
     if target.revision != base.revision + 1:
         raise StaleCheckpointError("delta target revision must be base revision + 1")
-    if target.parent_hash not in (None, base_digest):
+    if target.parent_hash not in (None, digest):
         raise StaleCheckpointError("delta target parent does not match its base")
     owned = _channels(channels, base.channel_count)
     ticks = target.channel_tick[list(owned)].copy()
@@ -279,41 +306,48 @@ def make_delta(base: PatientSnapshot, target: PatientSnapshot,
             indices = np.flatnonzero(before != after).astype(_I64, copy=False)
             if indices.size == 0:
                 continue
-            # Sparse: int64 index + int64 exact difference. Dense: int32 target.
+            # Sparse: int64 index + int64 exact difference. Dense: target array copy.
             if indices.size * 16 < after.nbytes:
-                values = after[indices].astype(_I64) - before[indices].astype(_I64)
-                changes.append(FieldDelta(channel, name, "add", values, indices))
+                if before.dtype == _I32:
+                    values = after[indices].astype(_I64) - before[indices].astype(_I64)
+                    changes.append(FieldDelta(channel, name, "add", values, indices))
+                else:
+                    b_sel = before[indices]
+                    a_sel = after[indices]
+                    # Check a_sel - b_sel fits signed int64 without wrap
+                    ov_pos = (b_sel < 0) & (a_sel > (_I64_MAX + b_sel))
+                    ov_neg = (b_sel > 0) & (a_sel < (_I64_MIN + b_sel))
+                    if np.any(ov_pos) or np.any(ov_neg):
+                        changes.append(FieldDelta(channel, name, "replace", after.copy()))
+                    else:
+                        values = (a_sel - b_sel).astype(_I64, copy=False)
+                        changes.append(FieldDelta(channel, name, "add", values, indices))
             else:
                 changes.append(FieldDelta(channel, name, "replace", after.copy()))
     label = worker_id if worker_id is not None else "channels:" + ",".join(map(str, owned))
     if not isinstance(label, str) or not label:
         raise CheckpointError("worker_id must be a nonempty string")
-    patch = DeltaPatch(dict(base.identity), base_digest, base.revision, target.revision,
+    patch = DeltaPatch(dict(base.identity), digest, base.revision, target.revision,
                        owned, ticks, _delta_schema(base), tuple(changes), label, "")
     return DeltaPatch(**{**patch.__dict__, "checksum": _patch_hash(patch)})
 
 
 def reduce_deltas(base: PatientSnapshot, patches: Iterable[DeltaPatch],
-                  expected_channels: Iterable[int] | None = None) -> PatientSnapshot:
-    """Validate complete, disjoint channel coverage and apply exact integer deltas.
-
-    The default requires every base channel exactly once. An explicit subset is
-    permitted for a scheduler that intentionally leaves all other channels still.
-    Patch order never changes the result. Duplicate worker/shard submissions are
-    rejected rather than counted twice; durable commit replay is idempotent.
-    """
+                  expected_channels: Iterable[int] | None = None,
+                  *, base_digest: str | None = None) -> PatientSnapshot:
+    """Validate complete, disjoint channel coverage and apply exact integer deltas."""
     expected = set(_channels(expected_channels, base.channel_count))
     patches = tuple(patches)
     if not patches:
         raise CheckpointError("no delta shards supplied")
-    base_digest = snapshot_hash(base)
+    digest = snapshot_hash(base) if base_digest is None else base_digest
     schema = _delta_schema(base)
     seen_channels: set[int] = set()
     seen_workers: set[str] = set()
     for patch in patches:
         if patch.identity != base.identity:
             raise IdentityMismatchError("cross-patient, graph, input, or profile delta")
-        if patch.base_hash != base_digest or patch.base_revision != base.revision:
+        if patch.base_hash != digest or patch.base_revision != base.revision:
             raise StaleCheckpointError("stale delta base")
         if patch.target_revision != base.revision + 1:
             raise StaleCheckpointError("invalid delta target revision")
@@ -343,10 +377,10 @@ def reduce_deltas(base: PatientSnapshot, patches: Iterable[DeltaPatch],
             if change.channel not in patch.channels or change.field not in fields or key in changed:
                 raise CheckpointError("invalid or duplicate field delta")
             changed.add(key)
-            # A slice preserves a writable view even for a scalar [C] field.
             destination = fields[change.field][change.channel:change.channel + 1].reshape(-1)
+            field_dtype = destination.dtype
             if change.mode == "replace":
-                values = _array(change.values, _I32, "replacement values")
+                values = _array(change.values, field_dtype, "replacement values")
                 if change.indices is not None or values.shape != destination.shape:
                     raise CheckpointError("invalid dense replacement")
                 destination[:] = values
@@ -357,28 +391,34 @@ def reduce_deltas(base: PatientSnapshot, patches: Iterable[DeltaPatch],
                         or np.any(indices < 0) or np.any(indices >= destination.size)
                         or np.any(indices[1:] <= indices[:-1])):
                     raise CheckpointError("invalid sparse indices")
-                old = destination[indices].astype(_I64)
-                # Check before adding: even a forged INT64_MAX delta must not
-                # overflow int64 and wrap before the int32 bounds check.
-                if np.any(values < _I32_MIN - old) or np.any(values > _I32_MAX - old):
-                    raise CheckpointError("integer delta addition would overflow int32")
-                destination[indices] = (old + values).astype(_I32)
+                if field_dtype == _I32:
+                    old = destination[indices].astype(_I64)
+                    if np.any(values < _I32_MIN - old) or np.any(values > _I32_MAX - old):
+                        raise CheckpointError("integer delta addition would overflow int32")
+                    destination[indices] = (old + values).astype(_I32)
+                else:
+                    old = destination[indices]
+                    ov_pos = (values > 0) & (old > (_I64_MAX - values))
+                    ov_neg = (values < 0) & (old < (_I64_MIN - values))
+                    if np.any(ov_pos) or np.any(ov_neg):
+                        raise CheckpointError("integer delta addition would overflow int64")
+                    destination[indices] = old + values
             else:
                 raise CheckpointError("unknown delta mode")
-    return PatientSnapshot(base.identity, base.revision + 1, ticks, fields, base_digest)
+    return PatientSnapshot(base.identity, base.revision + 1, ticks, fields, digest, base.state_schema)
 
 
 def _block_parts(snapshot: PatientSnapshot, channel: int):
-    # Ticks live in the checksummed manifest, so advancing a silent channel does
-    # not force unchanged neuron/metric arrays to be written again.
     yield _BLOCK_HEADER.pack(_BLOCK_MAGIC, channel)
     for _, value in sorted(snapshot.fields.items()):
-        yield np.ascontiguousarray(value[channel], dtype=_I32).tobytes()
+        target_dtype = _I64 if value.dtype.itemsize == 8 else _I32
+        row = value[channel]
+        if row.dtype != target_dtype or not row.flags.c_contiguous:
+            row = np.ascontiguousarray(row, dtype=target_dtype)
+        yield memoryview(row).cast("B")
 
 
 def _fsync_directory(path: Path) -> None:
-    # Windows does not expose a portable directory fsync. Files are flushed and
-    # the commit uses same-volume atomic rename; POSIX additionally syncs dirs.
     if os.name == "nt":
         return
     descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -435,8 +475,6 @@ class PatientCheckpointStore:
                       key=lambda path: path.name, reverse=True)
 
     def _cleanup_temporary(self) -> None:
-        # Called only under the process/file writer lock. No live writer can own
-        # one of these staging paths, so crash leftovers cannot accumulate.
         for path in self.root.iterdir():
             if not path.name.startswith((".tmp-generation-", ".tmp-current-")):
                 continue
@@ -459,7 +497,8 @@ class PatientCheckpointStore:
         if not _HEX.fullmatch(checksum) or hashlib.sha256(payload).hexdigest() != checksum:
             raise CheckpointError("manifest checksum mismatch")
         manifest = json.loads(payload)
-        if manifest.get("format") != "RINGS-INTEGER-CHECKPOINT" or manifest.get("version") != 1:
+        version = manifest.get("version")
+        if manifest.get("format") != "RINGS-INTEGER-CHECKPOINT" or version not in (1, 2):
             raise CheckpointError("unsupported checkpoint format")
         identity = _identity(manifest["identity"])
         if expected is not None and identity != expected:
@@ -472,16 +511,18 @@ class PatientCheckpointStore:
         if not isinstance(tick_values, list) or len(tick_values) != count:
             raise CheckpointError("invalid channel ticks")
         tick_values = [_checked_int(value, "channel tick") for value in tick_values]
-        if any(value > np.iinfo(np.int64).max for value in tick_values):
+        if any(value > _I64_MAX for value in tick_values):
             raise CheckpointError("channel tick exceeds int64")
         specs = manifest["fields"]
         if not isinstance(specs, list) or not specs:
             raise CheckpointError("invalid field schema")
-        shapes = {}
+        allowed_dtypes = ("<i4",) if version == 1 else ("<i4", "<i8")
+        shapes: dict[str, tuple[int, ...]] = {}
+        dtypes: dict[str, np.dtype] = {}
         expected_size = _BLOCK_HEADER.size
         for spec in specs:
-            name, dtype, shape = spec["name"], spec["dtype"], spec["shape"]
-            if not isinstance(name, str) or not _FIELD.fullmatch(name) or name in shapes or dtype != "<i4":
+            name, dtype_name, shape = spec["name"], spec["dtype"], spec["shape"]
+            if not isinstance(name, str) or not _FIELD.fullmatch(name) or name in shapes or dtype_name not in allowed_dtypes:
                 raise CheckpointError("invalid field schema")
             if not isinstance(shape, list) or not shape:
                 raise CheckpointError("invalid field shape")
@@ -489,10 +530,11 @@ class PatientCheckpointStore:
             if shape[0] != count:
                 raise CheckpointError("field channel count mismatch")
             shapes[name] = shape
-            expected_size += math.prod(shape[1:]) * 4
+            dt = _I64 if dtype_name == "<i8" else _I32
+            dtypes[name] = dt
+            expected_size += math.prod(shape[1:]) * dt.itemsize
         if list(shapes) != sorted(shapes):
             raise CheckpointError("field schema must be sorted")
-        # Validate lengths/paths before allocating arrays from untrusted metadata.
         for channel, block in enumerate(blocks):
             digest = block["sha256"]
             expected_name = f"channel-{channel:05d}-{digest}.bin"
@@ -504,7 +546,7 @@ class PatientCheckpointStore:
             if source.is_symlink() or not source.is_file() or source.stat().st_size != expected_size:
                 raise CheckpointError("missing or truncated channel block")
         ticks = np.asarray(tick_values, dtype=_I64)
-        fields = {name: np.empty(shape, dtype=_I32) for name, shape in shapes.items()}
+        fields = {name: np.empty(shape, dtype=dtypes[name]) for name, shape in shapes.items()}
         for channel, block in enumerate(blocks):
             content = (path / block["name"]).read_bytes()
             if hashlib.sha256(content).hexdigest() != block["sha256"]:
@@ -514,12 +556,13 @@ class PatientCheckpointStore:
                 raise CheckpointError("invalid channel block header")
             offset = _BLOCK_HEADER.size
             for name, shape in shapes.items():
+                dt = dtypes[name]
                 elements = math.prod(shape[1:])
-                fields[name][channel] = np.frombuffer(content, dtype=_I32,
+                fields[name][channel] = np.frombuffer(content, dtype=dt,
                                                        count=elements, offset=offset).reshape(shape[1:])
-                offset += elements * 4
+                offset += elements * dt.itemsize
         snapshot = PatientSnapshot(identity, manifest["revision"], ticks, fields,
-                                   manifest["parent_hash"])
+                                   manifest["parent_hash"], state_schema=version)
         digest = snapshot_hash(snapshot)
         if (digest != manifest["state_sha256"]
                 or (check_name and path.name != f"gen-{snapshot.revision:020d}-{digest}")):
@@ -549,20 +592,25 @@ class PatientCheckpointStore:
             self._cleanup_temporary()
             latest = self._latest(expected)
             if latest is not None:
-                # A crash after the directory commit but before pointer/rotation
-                # may leave three complete generations; finish retention here.
-                self._rotate(latest[1].identity)
+                self._rotate(latest[1].identity, verified_paths={latest[0]})
             return None if latest is None else latest[1]
 
-    def _rotate(self, expected: dict) -> None:
+    def _rotate(self, expected: dict, *, verified_paths: set[Path] | None = None) -> None:
+        verified = verified_paths or set()
         valid = 0
         for path in self._paths():
-            try:
-                self._read(path, expected)
-                valid += 1
-                retain = valid <= 2
-            except (OSError, ValueError, TypeError, KeyError, struct.error):
+            if valid >= 2:
                 retain = False
+            elif path in verified:
+                valid += 1
+                retain = True
+            else:
+                try:
+                    self._read(path, expected)
+                    valid += 1
+                    retain = valid <= 2
+                except (OSError, ValueError, TypeError, KeyError, struct.error):
+                    retain = False
             if not retain:
                 if path.is_symlink() or not path.is_dir():
                     path.unlink()
@@ -570,18 +618,20 @@ class PatientCheckpointStore:
                     shutil.rmtree(path)
         _fsync_directory(self.root)
 
-    def _save_locked(self, snapshot: PatientSnapshot) -> Path:
+    def _save_locked(self, snapshot: PatientSnapshot, *, precomputed_digest: str | None = None) -> Path:
         self._cleanup_temporary()
         expected = _identity(snapshot.identity)
         if self.identity is not None and self.identity != expected:
             raise IdentityMismatchError("snapshot does not belong to this patient store")
         latest = self._latest(expected)
-        digest = snapshot_hash(snapshot)
+        digest = snapshot_hash(snapshot) if precomputed_digest is None else precomputed_digest
+        verified: set[Path] = set()
         if latest is not None:
             old_path, previous, old_manifest = latest
-            previous_digest = snapshot_hash(previous)
+            verified.add(old_path)
+            previous_digest = old_manifest["state_sha256"]
             if snapshot.revision == previous.revision and digest == previous_digest:
-                self._rotate(expected)
+                self._rotate(expected, verified_paths=verified)
                 return old_path
             if snapshot.revision != previous.revision + 1 or snapshot.parent_hash != previous_digest:
                 raise StaleCheckpointError("checkpoint must be the immediate child of current state")
@@ -611,8 +661,6 @@ class PatientCheckpointStore:
                         os.link(source, target)
                         linked = True
                     except OSError:
-                        # Same-volume hardlinks may be unsupported on a selected
-                        # filesystem. Copying is slower but remains self-contained.
                         pass
                 if not linked:
                     with target.open("xb") as output:
@@ -621,8 +669,8 @@ class PatientCheckpointStore:
                         output.flush()
                         os.fsync(output.fileno())
                 blocks.append({"channel": channel, "name": name, "sha256": block_hash,
-                               "size": sum(map(len, parts))})
-            manifest = {"format": "RINGS-INTEGER-CHECKPOINT", "version": 1,
+                               "size": sum(len(p) for p in parts)})
+            manifest = {"format": "RINGS-INTEGER-CHECKPOINT", "version": snapshot.state_schema,
                         "identity": expected, "revision": snapshot.revision,
                         "parent_hash": snapshot.parent_hash,
                         "channel_count": snapshot.channel_count,
@@ -636,8 +684,6 @@ class PatientCheckpointStore:
             # Verify bytes read back from disk before the atomic commit point.
             self._read(temporary, expected, check_name=False)
             if destination.exists():
-                # A damaged generation with exactly this name can remain after
-                # fallback. It must not block a verified rewrite of the same state.
                 try:
                     self._read(destination, expected)
                 except (OSError, ValueError, TypeError, KeyError, struct.error):
@@ -646,7 +692,7 @@ class PatientCheckpointStore:
                     raise CheckpointError("unexpected existing generation")
             os.replace(temporary, destination)
             _fsync_directory(self.root)
-            self._read(destination, expected)
+            verified.add(destination)
             pointer = self.root / (".tmp-current-" + uuid.uuid4().hex)
             try:
                 _write_bytes(pointer, _json_bytes({"generation": destination.name,
@@ -657,7 +703,7 @@ class PatientCheckpointStore:
             finally:
                 if pointer.exists():
                     pointer.unlink()
-            self._rotate(expected)
+            self._rotate(expected, verified_paths=verified)
             self.identity = expected
             return destination
         finally:
@@ -672,39 +718,55 @@ class PatientCheckpointStore:
     def commit_patches(self, base: PatientSnapshot, patches: Iterable[DeltaPatch],
                        expected_channels: Iterable[int] | None = None) -> PatientSnapshot:
         """Reduce, compare the durable parent, then atomically apply; replay is safe."""
-        result = reduce_deltas(base, patches, expected_channels)
+        base_digest = snapshot_hash(base)
+        result = reduce_deltas(base, patches, expected_channels, base_digest=base_digest)
+        result_digest = snapshot_hash(result)
         with self._exclusive():
             latest = self._latest(_identity(base.identity))
             if latest is None:
                 raise StaleCheckpointError("commit_patches requires a durable base")
-            current_hash = snapshot_hash(latest[1])
-            if current_hash == snapshot_hash(result):
+            current_hash = latest[2]["state_sha256"]
+            if current_hash == result_digest:
                 return latest[1]
-            if current_hash != snapshot_hash(base):
+            if current_hash != base_digest:
                 raise StaleCheckpointError("durable parent changed before delta apply")
-            self._save_locked(result)
+            self._save_locked(result, precomputed_digest=result_digest)
             return result
 
 
 CheckpointStore = PatientCheckpointStore
 
 
+@dataclass
+class _RawDeltaJob:
+    identity: dict[str, Any]
+    ticks: np.ndarray
+    fields: dict[str, np.ndarray]
+    state_schema: int
+    channels_per_shard: int
+
+
 class AsyncCheckpointWriter:
-    """One active write plus one pending owned snapshot; full queue returns False.
+    """One active write plus one pending owned snapshot/capture; full queue returns False.
 
     Parents are never dropped or coalesced. The caller must retain its last
     accepted base when submit returns False and retry a correctly linked child.
     Any disk error becomes observable from submit/flush/close/raise_if_failed.
     """
 
-    def __init__(self, store: PatientCheckpointStore):
+    def __init__(self, store: PatientCheckpointStore, *, initial_base: PatientSnapshot | None = None):
         self.store = store
         self._condition = threading.Condition()
-        self._pending: PatientSnapshot | None = None
+        self._pending: PatientSnapshot | _RawDeltaJob | None = None
         self._inflight = False
         self._closed = False
         self._error: BaseException | None = None
         self._last_accepted: tuple[int, str, dict] | None = None
+        self._worker_base: PatientSnapshot | None = initial_base
+        self._worker_base_digest: str | None = snapshot_hash(initial_base) if initial_base is not None else None
+        self._last_ticks: np.ndarray | None = initial_base.channel_tick.copy() if initial_base is not None else None
+        if initial_base is not None:
+            self._last_accepted = (initial_base.revision, self._worker_base_digest, dict(initial_base.identity))
         self._thread = threading.Thread(target=self._run, name="rings-integer-checkpoint", daemon=True)
         self._thread.start()
 
@@ -717,6 +779,16 @@ class AsyncCheckpointWriter:
     def error(self) -> BaseException | None:
         with self._condition:
             return self._error
+
+    @property
+    def last_ticks(self) -> np.ndarray | None:
+        with self._condition:
+            return None if self._last_ticks is None else self._last_ticks.copy()
+
+    @property
+    def last_snapshot(self) -> PatientSnapshot | None:
+        with self._condition:
+            return self._worker_base
 
     def raise_if_failed(self) -> None:
         with self._condition:
@@ -742,6 +814,22 @@ class AsyncCheckpointWriter:
             owned = copy_snapshot(snapshot)
             self._pending = owned
             self._last_accepted = (owned.revision, digest, dict(owned.identity))
+            self._last_ticks = owned.channel_tick.copy()
+            self._condition.notify_all()
+            return True
+
+    def submit_delta_capture(self, identity: Mapping[str, Any], ticks: np.ndarray,
+                             fields: dict[str, np.ndarray], *, state_schema: int = 1,
+                             channels_per_shard: int = 7) -> bool:
+        """Accept freshly-owned channel-first arrays and perform DeltaReduce + save off the compute thread."""
+        with self._condition:
+            self.raise_if_failed()
+            if self._closed:
+                raise CheckpointError("checkpoint writer is closed")
+            if self._pending is not None:
+                return False
+            self._pending = _RawDeltaJob(dict(identity), ticks, fields, state_schema, channels_per_shard)
+            self._last_ticks = ticks.copy()
             self._condition.notify_all()
             return True
 
@@ -752,12 +840,45 @@ class AsyncCheckpointWriter:
                     self._condition.wait()
                 if self._pending is None:
                     return
-                snapshot = self._pending
+                item = self._pending
                 self._pending = None
                 self._inflight = True
                 self._condition.notify_all()
             try:
-                self.store.save(snapshot)
+                if isinstance(item, _RawDeltaJob):
+                    base = self._worker_base
+                    base_digest = self._worker_base_digest
+                    rev = 0 if base is None else base.revision + 1
+                    target = PatientSnapshot(item.identity, rev, item.ticks, item.fields,
+                                             base_digest, state_schema=item.state_schema)
+                    target_digest = snapshot_hash(target)
+                    if base is not None:
+                        ch_count = target.channel_count
+                        step = max(1, item.channels_per_shard)
+                        patches = [make_delta(base, target,
+                                              channels=range(c, min(c + step, ch_count)),
+                                              worker_id=f"channels-{c}",
+                                              base_digest=base_digest)
+                                   for c in range(0, ch_count, step)]
+                        reduced = reduce_deltas(base, patches, base_digest=base_digest)
+                        reduced_digest = snapshot_hash(reduced)
+                        if reduced_digest != target_digest:
+                            raise RuntimeError("reduced patient state does not match the captured state")
+                        snapshot = reduced
+                        snap_digest = reduced_digest
+                    else:
+                        snapshot = target
+                        snap_digest = target_digest
+                    self.store.save(snapshot)
+                    with self._condition:
+                        self._worker_base = snapshot
+                        self._worker_base_digest = snap_digest
+                        self._last_accepted = (snapshot.revision, snap_digest, dict(snapshot.identity))
+                else:
+                    self.store.save(item)
+                    with self._condition:
+                        self._worker_base = item
+                        self._worker_base_digest = snapshot_hash(item)
             except BaseException as exc:
                 with self._condition:
                     self._error = exc
@@ -771,11 +892,11 @@ class AsyncCheckpointWriter:
                 self._condition.notify_all()
 
     def flush(self, timeout: float | None = None) -> None:
-        deadline = None if timeout is None else time.monotonic() + timeout
+        deadline = None if timeout is None else time.perf_counter() + timeout
         with self._condition:
             while self._inflight or self._pending is not None:
                 self.raise_if_failed()
-                remaining = None if deadline is None else deadline - time.monotonic()
+                remaining = None if deadline is None else deadline - time.perf_counter()
                 if remaining is not None and remaining <= 0:
                     raise TimeoutError("checkpoint flush timed out")
                 self._condition.wait(remaining)

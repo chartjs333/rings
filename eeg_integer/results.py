@@ -34,8 +34,6 @@ def atomic_write(path: Path, data: bytes) -> None:
 
 
 def completed(path: Path, identity: dict) -> bool:
-    # A missing/torn COMPLETE marker must never permit overwriting a different
-    # run. Check any surviving identity-bearing record first.
     for name in ("identity.json", "summary.json"):
         candidate = path / name
         if candidate.exists():
@@ -62,7 +60,7 @@ def completed(path: Path, identity: dict) -> bool:
 
 
 def bind_identity(path: Path, identity: dict) -> None:
-    completed(path, identity)  # validates surviving records even if incomplete
+    completed(path, identity)
     marker = path / "identity.json"
     if not marker.exists():
         if path.exists() and any(p.name in ("responses.bin", "metrics.npz", "COMPLETE.json")
@@ -84,8 +82,10 @@ def write_result(path: Path, snapshot: PatientSnapshot, graph: Graph,
                          float(profile.threshold_fraction))
     atomic_write(path / "responses.bin", header + qualified.astype(np.uint8).tobytes())
     c, n = np.nonzero(qualified)
+    max_amp_dtype = "<i8" if profile.is_v2 else "<i4"
     values = {name: np.asarray(fields[name][c, n], dtype="<i4")
-              for name in ("first_ms", "episodes", "duration_ms", "max_amp")}
+              for name in ("first_ms", "episodes", "duration_ms")}
+    values["max_amp"] = np.asarray(fields["max_amp"][c, n], dtype=max_amp_dtype)
     values.update(channel=c.astype("<i4"), node=n.astype("<i4"), flywire_id=graph.ids[n])
     tmp = path / (".metrics." + uuid.uuid4().hex + ".tmp")
     try:
@@ -96,16 +96,17 @@ def write_result(path: Path, snapshot: PatientSnapshot, graph: Graph,
         os.replace(tmp, path / "metrics.npz")
     finally:
         tmp.unlink(missing_ok=True)
+    state_digest = snapshot_hash(snapshot)
     summary = {"format": "RINGS-INTEGER-RESULT", "version": 1, "backend": backend,
                "identity": identity, "numeric_profile": profile.as_dict(),
                "nodes": nodes, "channels": channels, "total_steps": total_steps,
                "qualified_pairs": int(qualified.sum()),
                "qualified_by_channel": qualified.sum(axis=1).tolist(),
-               "state_sha256": snapshot_hash(snapshot),
+               "state_sha256": state_digest,
                "amplitude_unit": {"numerator": 1, "denominator": profile.amp_scale},
                "fp64_equivalence": "not_asserted"}
     atomic_write(path / "summary.json", canonical_json(summary))
-    marker = {"identity": identity, "state_sha256": snapshot_hash(snapshot),
+    marker = {"identity": identity, "state_sha256": state_digest,
               "files": {name: file_hash(path / name)
                         for name in ("responses.bin", "summary.json", "metrics.npz")}}
     atomic_write(path / "COMPLETE.json", canonical_json(marker))
