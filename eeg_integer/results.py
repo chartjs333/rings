@@ -86,7 +86,11 @@ def write_result(path: Path, snapshot: PatientSnapshot, graph: Graph,
     values = {name: np.asarray(fields[name][c, n], dtype="<i4")
               for name in ("first_ms", "episodes", "duration_ms")}
     values["max_amp"] = np.asarray(fields["max_amp"][c, n], dtype=max_amp_dtype)
-    values.update(channel=c.astype("<i4"), node=n.astype("<i4"), flywire_id=graph.ids[n])
+    values.update(channel=c.astype("<i4"), node=n.astype("<i4"))
+    if graph.human is None:
+        values["flywire_id"] = graph.ids[n]
+    else:
+        values["region_id"] = np.asarray(graph.human["region_ids"])[n]
     tmp = path / (".metrics." + uuid.uuid4().hex + ".tmp")
     try:
         with tmp.open("xb") as stream:
@@ -105,6 +109,10 @@ def write_result(path: Path, snapshot: PatientSnapshot, graph: Graph,
                "state_sha256": state_digest,
                "amplitude_unit": {"numerator": 1, "denominator": profile.amp_scale},
                "fp64_equivalence": "not_asserted"}
+    if graph.human is not None:
+        summary["connectome"] = graph.human
+        summary["qualified_channels_by_region"] = dict(zip(
+            graph.human["region_ids"], qualified.sum(axis=0).tolist()))
     atomic_write(path / "summary.json", canonical_json(summary))
     marker = {"identity": identity, "state_sha256": state_digest,
               "files": {name: file_hash(path / name)

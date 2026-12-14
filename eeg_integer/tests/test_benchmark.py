@@ -74,6 +74,36 @@ class BenchmarkReportTests(unittest.TestCase):
 
 
 class BenchmarkSubprocessTests(unittest.TestCase):
+    def test_human_benchmark_passes_region_and_uses_manifest_hash(self):
+        from src.rings_fly.connectome import save_connectome
+        from src.rings_fly.human import load_human_matrix
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            labels, matrix = root / "labels.csv", root / "matrix.csv"
+            labels.write_text("A,B")
+            matrix.write_text("0,1\n1,0")
+            bundle = root / "regions"
+            save_connectome(load_human_matrix(labels, matrix, source="synthetic"), bundle)
+            source = root / "drive.bin"
+            _write_drive(source, np.full((8, 28), 0.1))
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({"patients": [
+                {"patient_id": "synthetic", "drive_bin": str(source), "window_ms": 8}]}))
+            output = root / "bench"
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = benchmark.main([
+                    "--manifest", str(manifest), "--brain", "human", "--graph", str(bundle),
+                    "--stimulus-region", "B", "--out-dir", str(output), "--threads", "1",
+                    "--batches", "1", "--limit", "1", "--window-ms", "8", "--allow-missing-cpu-sensor",
+                ])
+            self.assertEqual(result, 0)
+            report = json.loads(next(output.glob("*/benchmark_results.json")).read_text())
+            self.assertEqual(report["graph_sha256"], benchmark.file_hash(bundle / "metadata.json"))
+            self.assertEqual(report["stimulus_region"], "B")
+            summary = json.loads(next(output.glob("*/*/*/summary.json")).read_text())
+            self.assertEqual(summary["connectome"]["stimulus_region"], "B")
+
     def test_synthetic_fixed_cohort_alternating_checkpoint_runs(self):
         build_dir = DEFAULT_BUILD_DIR
         build("cpu", build_dir)

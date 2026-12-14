@@ -24,7 +24,7 @@ from typing import Any
 import uuid
 
 from .build import DEFAULT_BUILD_DIR, build
-from .graph import file_hash
+from .graph import file_hash, graph_identity_file
 from .profile import I32_MAX, canonical_json, object_hash
 from .results import atomic_write, completed, patient_key
 
@@ -49,7 +49,9 @@ def parse_batches(value: str) -> tuple[int, ...]:
 def parser() -> argparse.ArgumentParser:
     result = argparse.ArgumentParser(description=__doc__)
     result.add_argument("--manifest", type=Path, required=True)
-    result.add_argument("--graph", type=Path, required=True)
+    result.add_argument("--brain", choices=("flywire", "human"), default="flywire")
+    result.add_argument("--graph", type=Path, required=True, help="RINGSCSR file or import-human directory")
+    result.add_argument("--stimulus-region", help="Exact input region label for --brain human")
     result.add_argument("--out-dir", type=Path, required=True)
     result.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
     result.add_argument("--profile", choices=("int64", "int32"), default="int64")
@@ -123,7 +125,11 @@ def _validate(args: argparse.Namespace) -> tuple[dict, list[dict]]:
         raise BenchmarkError("each selected patient needs a patient_id") from exc
     if len(set(ids)) != args.limit or any(not value for value in ids):
         raise BenchmarkError("selected patient identities must be distinct and nonempty")
-    if not args.graph.is_file():
+    try:
+        args.graph_identity = graph_identity_file(args.graph, args.brain, args.stimulus_region)
+    except ValueError as exc:
+        raise BenchmarkError(str(exc)) from exc
+    if not args.graph_identity.is_file():
         raise BenchmarkError("graph file does not exist")
     return manifest, selected
 
@@ -221,6 +227,8 @@ def _command(args: argparse.Namespace, output: Path, batch_size: int, interval: 
                "--checkpoint-every-sec", str(interval), "--fresh", "--pause-mode", "exit",
                "--gpu-pause-temp", str(args.gpu_pause_temp), "--gpu-resume-temp", str(args.gpu_resume_temp),
                "--cpu-pause-temp", str(args.cpu_pause_temp), "--cpu-resume-temp", str(args.cpu_resume_temp)]
+    if args.brain == "human":
+        command.extend(("--brain", "human", "--stimulus-region", args.stimulus_region))
     if args.cpu_temp_file is not None:
         command.extend(("--cpu-temp-file", str(args.cpu_temp_file)))
     if args.allow_missing_cpu_sensor:
@@ -263,7 +271,7 @@ def _result_workload(output: Path, selected: list[dict], args: argparse.Namespac
 def _run_one(args: argparse.Namespace, selected: list[dict], session: Path,
              batch_size: int, repeat: int, mode: str, interval: float,
              manifest_hash: str, graph_hash: str) -> dict:
-    if file_hash(args.manifest) != manifest_hash or file_hash(args.graph) != graph_hash:
+    if file_hash(args.manifest) != manifest_hash or file_hash(args.graph_identity) != graph_hash:
         raise BenchmarkError("manifest or graph changed after the benchmark selection was fixed")
     run_id = f"b{batch_size:02d}-r{repeat:02d}-{mode}"
     output = session / run_id
@@ -302,7 +310,7 @@ def run_exit_paused() -> int:
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     _manifest, selected = _validate(args)
-    manifest_hash, graph_hash = file_hash(args.manifest), file_hash(args.graph)
+    manifest_hash, graph_hash = file_hash(args.manifest), file_hash(args.graph_identity)
     session_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:12]
     session = args.out_dir / session_id
     session.mkdir(parents=True, exist_ok=False)
@@ -324,6 +332,8 @@ def main(argv: list[str] | None = None) -> int:
                                      "noise and thermal conditions can affect the ratio; no 1–2% guarantee",
         "runs": [], "checkpoint_comparisons": [],
     }
+    if args.brain == "human":
+        report.update(brain="human", stimulus_region=args.stimulus_region)
     atomic_write(report_path, canonical_json(report))
     try:
         print(f"[integer-benchmark] fixed cohort: first {args.limit} distinct manifest patients, "

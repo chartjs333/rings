@@ -11,11 +11,13 @@ import csv
 from hashlib import sha256
 import json
 from pathlib import Path
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
 import numpy as np
-import pandas as pd
 from scipy import sparse
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 
 @dataclass
@@ -65,6 +67,8 @@ def _column(frame: pd.DataFrame, alternatives: tuple[str, ...]) -> str:
 
 
 def _read_csv(path: str | Path) -> pd.DataFrame:
+    import pandas as pd
+
     with Path(path).open(encoding="utf-8-sig", newline="") as handle:
         header = next(csv.reader(handle), [])
     if len(header) != len(set(header)):
@@ -78,6 +82,8 @@ def _read_csv(path: str | Path) -> pd.DataFrame:
 
 def _signs(nodes: pd.DataFrame, unknown_nt: str,
            nt_signs: Mapping[str, float] | None) -> tuple[np.ndarray, dict]:
+    import pandas as pd
+
     if unknown_nt not in {"error", "zero"}:
         raise ValueError("unknown_nt must be 'error' or explicit 'zero'")
     if "sign" in nodes:
@@ -115,6 +121,8 @@ def load_csv(nodes_path: str | Path, connections_path: str | Path, *,
     normalize='row_abs' divides each row by max(1, sum(abs(row))); 'none'
     retains signed counts. Unknown neurotransmitters are errors by default.
     """
+    import pandas as pd
+
     if normalize not in {"row_abs", "none"}:
         raise ValueError("normalize must be 'row_abs' or 'none'")
     nodes = _read_csv(nodes_path)

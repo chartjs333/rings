@@ -1,4 +1,4 @@
-"""Read the existing RINGSCSR graph without altering the source graph or CPU code."""
+"""Load FlyWire RINGSCSR files or human regional bundles into the same integer CSR."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -28,6 +28,7 @@ class Graph:
     stimulus: int
     source_sha256: str
     float_weights: np.ndarray | None = None
+    human: dict | None = None
 
     @property
     def nodes(self) -> int:
@@ -117,5 +118,52 @@ def load_graph(path: Path, stimulus_id: int, profile: Profile, *, keep_float: bo
         raise ValueError("stimulus must occur exactly once in graph")
     graph = Graph(row, pre, quantize(raw, profile.weight_frac_bits, width=profile.bit_width), ids,
                   int(found[0]), file_hash(path), raw if keep_float else None)
+    graph.validate()
+    return graph
+
+
+def graph_identity_file(path: Path, brain: str, stimulus_region: str | None) -> Path:
+    """The human manifest binds the ordered labels and the sparse matrix by SHA-256."""
+    if brain == "human":
+        if not stimulus_region:
+            raise ValueError("--brain human requires --stimulus-region")
+        if not path.is_dir():
+            raise ValueError("--brain human requires --graph pointing to an import-human directory")
+        return path / "metadata.json"
+    if stimulus_region is not None:
+        raise ValueError("--stimulus-region requires --brain human")
+    if path.is_dir():
+        raise ValueError("FlyWire requires a RINGSCSR file. Use --brain human for a regional directory.")
+    return path
+
+
+def load_human_graph(path: Path, stimulus_region: str, profile: Profile) -> Graph:
+    # eeg_integer runs from the checkout. Keep SciPy out of the RINGSCSR loader.
+    from src.rings_fly.connectome import load_connectome
+    from src.rings_fly.human import SCHEMA
+
+    manifest = graph_identity_file(path, "human", stimulus_region)
+    digest = file_hash(manifest)
+    bundle = load_connectome(path)
+    meta = bundle.metadata
+    if file_hash(manifest) != digest:
+        raise ValueError("Human graph manifest changed during loading")
+    if (meta.get("schema") != SCHEMA or meta.get("species") != "Homo sapiens"
+            or meta.get("node_kind") != "region" or meta.get("normalization") != "row_abs"):
+        raise ValueError("Expected an import-human regional connectome")
+    if stimulus_region not in bundle.index_by_id:
+        raise ValueError(f"Unknown stimulus region: {stimulus_region}")
+    matrix = bundle.weights
+    nodes = len(bundle.node_ids)
+    if nodes > I32_MAX or matrix.nnz > I32_MAX:
+        raise ValueError("Human graph exceeds integer CSR range")
+    if (np.any(matrix.data < 0) or np.any(matrix.diagonal() != 0)
+            or np.any(matrix.sum(axis=1) > 1 + 1e-12)):
+        raise ValueError("Invalid normalized regional weights")
+    # Numeric indices are local to this bundle. Region names remain exact strings.
+    graph = Graph(matrix.indptr.astype("<i8"), matrix.indices.astype("<i4"),
+                  quantize(matrix.data, profile.weight_frac_bits, width=profile.bit_width),
+                  np.arange(nodes, dtype="<i8"), bundle.index_by_id[stimulus_region], digest,
+                  human={**meta, "region_ids": list(bundle.node_ids), "stimulus_region": stimulus_region})
     graph.validate()
     return graph

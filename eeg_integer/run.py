@@ -19,7 +19,7 @@ import numpy as np
 from .build import DEFAULT_BUILD_DIR
 from .checkpoint import (AsyncCheckpointWriter, Identity, PatientCheckpointStore,
                          PatientSnapshot, make_delta, reduce_deltas, snapshot_hash)
-from .graph import Graph, load_graph
+from .graph import Graph, graph_identity_file, load_graph, load_human_graph
 from .native import Engine
 from .profile import FIELD_NAMES, I32_MAX, Profile, canonical_json, object_hash, quantize
 from .results import atomic_write, bind_identity, completed, patient_key, write_result
@@ -418,7 +418,10 @@ def run_batch(args: argparse.Namespace, graph: Graph, profile: Profile,
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--manifest", type=Path, required=True)
-    p.add_argument("--graph", type=Path, default=REPO / ".runtime/java_graph/graph.bin")
+    p.add_argument("--brain", choices=("flywire", "human"), default="flywire")
+    p.add_argument("--graph", type=Path, default=REPO / ".runtime/java_graph/graph.bin",
+                   help="FlyWire RINGSCSR file or import-human bundle directory")
+    p.add_argument("--stimulus-region", help="Exact input region label, required for --brain human")
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--backend", choices=("cpu", "cuda", "gpu"), default="cpu")
     p.add_argument("--profile", choices=("int64", "int32"), default="int64",
@@ -468,10 +471,6 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError("supply --cpu-temp-file with real CPU degrees C, or explicitly --allow-missing-cpu-sensor")
     if args.backend == "cpu" and args.gpu_power_limit_w is not None:
         raise ValueError("GPU power limit requires --backend cuda")
-    args.out_dir = args.out_dir.resolve()
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    args.checkpoint_dir = (args.checkpoint_dir or (args.out_dir / "_checkpoints")).resolve()
-    args.pause_file = args.pause_file or (args.out_dir / "PAUSE")
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     selected = list(manifest["patients"])
     if args.limit:
@@ -486,7 +485,15 @@ def main(argv: list[str] | None = None) -> int:
                       args.min_duration_ms if args.min_duration_ms is not None else int(manifest.get("min_duration_ms", 5)),
                       args.warmup_ms if args.warmup_ms is not None else int(manifest.get("warmup_ms", 0)),
                       version=version)
-    graph = load_graph(args.graph, int(manifest.get("stimulus_flywire_id", "720575940624963786")), profile)
+    if args.brain == "human":
+        graph = load_human_graph(args.graph, args.stimulus_region, profile)
+    else:
+        path = graph_identity_file(args.graph, args.brain, args.stimulus_region)
+        graph = load_graph(path, int(manifest.get("stimulus_flywire_id", "720575940624963786")), profile)
+    args.out_dir = args.out_dir.resolve()
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    args.checkpoint_dir = (args.checkpoint_dir or (args.out_dir / "_checkpoints")).resolve()
+    args.pause_file = args.pause_file or (args.out_dir / "PAUSE")
     reports = []
     skipped = 0
     watchdog = ThermalWatchdog(gpu_index=0 if args.backend == "cuda" else None,
@@ -507,8 +514,10 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 rc, report = run_batch(args, graph, profile, patients, watchdog)
                 reports.append(report)
-                atomic_write(args.out_dir / "run_report.json", canonical_json(
-                    {"numeric_profile": profile.as_dict(), "batches": reports, "already_completed": skipped}))
+                run_report = {"numeric_profile": profile.as_dict(), "batches": reports, "already_completed": skipped}
+                if graph.human is not None:
+                    run_report["connectome"] = graph.human
+                atomic_write(args.out_dir / "run_report.json", canonical_json(run_report))
             finally:
                 _close_writers(patients)
             if rc:

@@ -68,6 +68,12 @@ class ComparisonTests(unittest.TestCase):
     def _compare(self):
         return compare_results(self.integer_dir, self.reference_summary)
 
+    def test_human_region_indices_cannot_be_compared_as_flywire_ids(self):
+        self.graph.human = {"node_kind": "region", "region_ids": ["one", "two", "three", "four"]}
+        self._write_integer()
+        with self.assertRaisesRegex(ValueError, "human regional results"):
+            self._compare()
+
     def test_equal_maps_and_published_metrics_do_not_claim_bitwise_equivalence(self):
         result = self._compare()
         self.assertTrue(result["response_map"]["exact_match"])

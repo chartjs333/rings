@@ -138,6 +138,60 @@ class RunnerIntegrationTests(unittest.TestCase):
         summary = json.loads((self._result_dir("baseline", self.patient_ids[0]) / "summary.json").read_text())
         self.assertGreater(summary["qualified_pairs"], 0, "fixture must exercise nonempty metric results")
 
+    def test_human_region_input_cpu_resume_identity_and_outputs(self):
+        from src.rings_fly.connectome import save_connectome
+        from src.rings_fly.human import load_human_matrix
+
+        labels, matrix = self.root / "labels.csv", self.root / "matrix.csv"
+        labels.write_text("001,Cortex,Lput,isolated")
+        matrix.write_text("0,1,0,0\n1,0,2,0\n0,2,0,0\n0,0,0,0\n")
+        self.graph = self.root / "regional"
+        save_connectome(load_human_matrix(labels, matrix, source="synthetic"), self.graph)
+        # Reuse the same manifest, including its legacy stimulus_flywire_id.
+        options = ("--brain", "human", "--stimulus-region", "Cortex")
+        with self.assertRaisesRegex(ValueError, "Unknown stimulus region"):
+            self._main("unknown", "--brain", "human", "--stimulus-region", "cortex")
+        with self.assertRaisesRegex(ValueError, "FlyWire requires"):
+            self._main("legacy")
+        self.assertEqual(self._main("regional-base", *options), 0)
+        self.assertEqual(self._main("regional-resume", *options, "--stop-after-steps", "13"), run.EXIT_PAUSED)
+        with self.assertRaisesRegex(ValueError, "different run"):
+            self._main("regional-resume", "--brain", "human", "--stimulus-region", "Lput")
+        self.assertEqual(self._main("regional-resume", *options), 0)
+        for patient in self.patient_ids:
+            path = self._result_dir("regional-resume", patient)
+            base = self._result_dir("regional-base", patient)
+            self.assertEqual((path / "responses.bin").read_bytes(), (base / "responses.bin").read_bytes())
+            summary = json.loads((path / "summary.json").read_text())
+            self.assertEqual(summary["connectome"]["stimulus_region"], "Cortex")
+            self.assertEqual(summary["qualified_channels_by_region"]["isolated"], 0)
+            self.assertGreater(summary["qualified_channels_by_region"]["Lput"], 0)
+            with np.load(path / "metrics.npz", allow_pickle=False) as metrics, \
+                    np.load(base / "metrics.npz", allow_pickle=False) as reference:
+                self.assertNotIn("flywire_id", metrics.files)
+                self.assertEqual(set(metrics["region_id"]), {"001", "Cortex", "Lput"})
+                for name in metrics.files:
+                    np.testing.assert_array_equal(metrics[name], reference[name])
+        self.assertEqual(self._main("regional-32", *options, "--profile", "int32"), 0)
+        # The weights and stimulus index stay unchanged, but labels are part of graph identity.
+        labels.write_text("002,Cortex,Lput,isolated")
+        save_connectome(load_human_matrix(labels, matrix, source="synthetic"), self.graph)
+        with self.assertRaisesRegex(ValueError, "different run"):
+            self._main("regional-base", *options)
+        (self.graph / "nodes.json").write_text("[]")
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            self._main("regional-tampered", *options)
+
+    def test_brain_options_never_fall_back_to_flywire(self):
+        with self.assertRaisesRegex(ValueError, "requires --stimulus-region"):
+            self._main("missing", "--brain", "human")
+        with self.assertRaisesRegex(ValueError, "requires --brain human"):
+            self._main("wrong-mode", "--stimulus-region", "Lput")
+        with self.assertRaisesRegex(ValueError, "import-human directory"):
+            self._main("wrong-graph", "--brain", "human", "--stimulus-region", "Lput")
+        for name in ("missing", "wrong-mode", "wrong-graph"):
+            self.assertFalse((self.root / name).exists())
+
     def test_batch_one_and_two_have_identical_independent_patient_results(self):
         self.assertEqual(self._main("batch-one", "--batch-size", "1"), 0)
         self.assertEqual(self._main("batch-two", "--batch-size", "2"), 0)

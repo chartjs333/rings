@@ -238,6 +238,8 @@ def compare_results(integer_patient: Path | str, reference_summary: Path | str,
     reference = _json(reference_path, "reference summary")
     if summary.get("format") != "RINGS-INTEGER-RESULT" or summary.get("version") != 1:
         raise ValueError("unsupported integer result format")
+    if summary.get("connectome", {}).get("node_kind") == "region":
+        raise ValueError("FlyWire reference comparison does not support human regional results")
     identity = summary.get("identity")
     if not isinstance(identity, dict):
         raise ValueError("integer result has no identity")

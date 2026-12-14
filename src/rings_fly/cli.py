@@ -17,6 +17,7 @@ from scipy import sparse
 
 from .connectome import Connectome, load_csv, load_connectome, save_connectome
 from .dynamics import DynamicsConfig, RingFlyDynamics, GateSummary
+from .human import load_hcp82, load_human_matrix
 
 
 def _json(path: Path, value) -> None:
@@ -56,9 +57,9 @@ def run_experiment(graph: Connectome, *, out: Path, stimulate: list[str],
     if not np.isfinite(amplitude) or amplitude < 0:
         raise ValueError("amplitude must be finite and nonnegative")
     if not stimulate or not readout:
-        raise ValueError("Specify at least one stimulus and one readout neuron")
+        raise ValueError("Specify at least one stimulus and one readout node")
     if len(set(readout)) > 32:
-        raise ValueError("Select at most 32 readout neurons; full state traces are not saved")
+        raise ValueError("Select at most 32 readout nodes; full state traces are not saved")
     onset = steps // 10 if onset is None else onset
     offset = max(onset + 1, steps * 8 // 10) if offset is None else offset
     if not 0 <= onset < offset <= steps:
@@ -102,7 +103,8 @@ def run_experiment(graph: Connectome, *, out: Path, stimulate: list[str],
         summary = GateSummary(len(graph.node_ids))
         with (out / f"{name}_trace.csv").open("w", newline="", encoding="utf-8") as handle:
             writer = csv.writer(handle)
-            writer.writerow(["step", "time_s", "neuron_id", "activity", "gate_open", "phase_rad"])
+            id_column = "region_id" if graph.metadata.get("node_kind") == "region" else "neuron_id"
+            writer.writerow(["step", "time_s", id_column, "activity", "gate_open", "phase_rad"])
             for step in range(steps):
                 external.fill(0.0)
                 if onset <= step < offset:
@@ -160,20 +162,38 @@ def main(argv=None):
     imp.add_argument("--unknown-nt", choices=["error", "zero"], default="error")
     imp.add_argument("--nt-signs", type=Path,
                      help="JSON object of explicit neurotransmitter sign assumptions; unnecessary when CSV has sign column")
+    human = sub.add_parser("import-human", help="Build a regional human structural connectome")
+    inputs = human.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--hcp82", action="store_true", help="Fetch the pinned ENIGMA/HCP 82-region graph")
+    inputs.add_argument("--matrix", type=Path, help="Local symmetric nonnegative matrix CSV, without headers")
+    human.add_argument("--local-dir", type=Path, help="Read both pinned --hcp82 CSVs offline from this directory")
+    human.add_argument("--labels", type=Path, help="One CSV row in --matrix order")
+    human.add_argument("--source", help="Source/version for --matrix")
+    human.add_argument("--out", type=Path, required=True)
     demo = sub.add_parser("demo", help="Run a clearly labelled synthetic wiring check")
     _add_run_options(demo)
     run = sub.add_parser("run", help="Run phase/fixed-gate and optional silencing comparisons on an imported graph")
     _add_run_options(run)
     run.add_argument("--connectome", type=Path, required=True)
-    run.add_argument("--stimulate", action="append", required=True, metavar="NEURON_ID")
-    run.add_argument("--readout", action="append", required=True, metavar="NEURON_ID")
-    run.add_argument("--silence", action="append", default=[], metavar="NEURON_ID")
+    run.add_argument("--stimulate", action="append", required=True, metavar="NODE_ID")
+    run.add_argument("--readout", action="append", default=[], metavar="NODE_ID")
+    run.add_argument("--readout-group", choices=["basal-ganglia"], help="Include eight HCP82 regions")
+    run.add_argument("--silence", action="append", default=[], metavar="NODE_ID")
     args = parser.parse_args(argv)
     try:
-        if args.command == "import-csv":
-            nt_signs = json.loads(args.nt_signs.read_text(encoding="utf-8")) if args.nt_signs else None
-            graph = load_csv(args.neurons, args.connections, normalize=args.normalization,
-                             source=args.source, unknown_nt=args.unknown_nt, nt_signs=nt_signs)
+        if args.command in {"import-csv", "import-human"}:
+            if args.command == "import-csv":
+                nt_signs = json.loads(args.nt_signs.read_text(encoding="utf-8")) if args.nt_signs else None
+                graph = load_csv(args.neurons, args.connections, normalize=args.normalization,
+                                 source=args.source, unknown_nt=args.unknown_nt, nt_signs=nt_signs)
+            elif args.hcp82:
+                if args.labels is not None or args.source is not None:
+                    raise ValueError("--hcp82 uses its own labels and source")
+                graph = load_hcp82(args.local_dir)
+            else:
+                if args.local_dir is not None or args.labels is None or not args.source:
+                    raise ValueError("--matrix requires --labels and --source, and excludes --local-dir")
+                graph = load_human_matrix(args.labels, args.matrix, source=args.source)
             _fresh_directory(args.out)
             save_connectome(graph, args.out)
             print(json.dumps({"graph": str(args.out), "n_nodes": len(graph.node_ids), "n_edges": int(graph.weights.nnz)}))
@@ -187,6 +207,11 @@ def main(argv=None):
         else:
             graph = load_connectome(args.connectome)
             stimulate, readout, silence = args.stimulate, args.readout, args.silence
+            if args.readout_group:
+                group = graph.metadata.get("readout_groups", {}).get(args.readout_group)
+                if not group:
+                    raise ValueError(f"Unknown readout group for this connectome: {args.readout_group}")
+                readout.extend(group)
         report = run_experiment(graph, out=args.out, stimulate=stimulate, readout=readout,
                                 silence=silence, steps=args.steps, onset=args.onset, offset=args.offset,
                                 amplitude=args.amplitude, config=config)

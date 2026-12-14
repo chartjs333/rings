@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rings-fly"
 version = "0.1.0"
-description = "Experimental RINGS phase nodes on directed Drosophila connectome graphs"
+description = "Experimental RINGS dynamics on Drosophila neurons and human regional connectomes"
 requires-python = ">=3.10"
 dependencies = ["numpy>=1.26", "scipy>=1.11"]
 license = {file = "LICENSE.txt"}

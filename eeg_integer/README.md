@@ -59,6 +59,24 @@ the other backend to resume on that backend. Backend and thread count are not
 part of the mathematical run identity; graph, input, numerical profile and
 scoring/preprocessing configuration are.
 
+### Optional human regional graph
+
+FlyWire remains the default. To run the same 28 independent EEG channels on
+a regional graph, prepare it once from the repository root with
+`python -m rings_fly import-human --hcp82 --out .runtime/human82` after
+`python -m pip install -e .`. In either `eeg_integer.run` or `eeg_integer.benchmark`,
+replace the FlyWire graph argument with
+`--brain human --graph .runtime/human82 --stimulus-region L_precentral`.
+Use a separate output directory. The explicit region overrides any legacy
+`stimulus_flywire_id` in the cohort manifest.
+
+Each node represents one region. The drive is a model input at the named
+region, with no EEG source localization. Regional metrics use string
+`region_id` and the summary includes the ordered region labels. See the
+[regional graph guide](../docs/HUMAN_RU.md) for matrix inputs, sources,
+limitations and CPU verification. The original FlyWire verification
+figures above apply to FlyWire only.
+
 ### Windows build
 
 From the repository root, with the existing Python environment:
